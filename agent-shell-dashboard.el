@@ -225,6 +225,18 @@ already visible in some window is selected there instead."
   :type '(choice (const :tag "Same as agent-shell" nil)
                  (cons (repeat function) alist)))
 
+(defcustom agent-shell-dashboard-quit-on-open t
+  "What `RET'/`o' does with the dashboard after opening a session.
+t (the default) kills the dashboard buffer, so it no longer shows up in
+buffer lists; the next `agent-shell-dashboard' renders a fresh one.
+`bury' keeps the buffer (and its row position) but moves it to the end
+of the buffer list.  Either way, a dashboard window left on screen
+because the session opened in a different window is deleted.  nil
+leaves the dashboard alone, e.g. to keep it as a persistent panel."
+  :type '(choice (const :tag "Kill the dashboard buffer" t)
+                 (const :tag "Bury the dashboard buffer" bury)
+                 (const :tag "Leave the dashboard alone" nil)))
+
 (defcustom agent-shell-dashboard-send-function #'agent-shell-send-dwim
   "Command invoked by `s' to send context to the session at point.
 Called interactively from the buffer you were last working in (see
@@ -1446,13 +1458,34 @@ A live-session row is switched to; a recent-session row is resumed via
 `agent-shell-dashboard-resume-recent-function'."
   (interactive)
   (let ((buf (agent-shell-dashboard--buffer-at-point))
-        (session (agent-shell-dashboard--session-at-point)))
+        (session (agent-shell-dashboard--session-at-point))
+        (dash-win (selected-window))
+        (dash-buf (current-buffer)))
     (cond
      (buf (if (buffer-live-p buf)
               (agent-shell-dashboard--display buf)
             (user-error "That session's buffer is gone — press g to refresh")))
      (session (funcall agent-shell-dashboard-resume-recent-function session))
-     (t (user-error "Point is not on a session row")))))
+     (t (user-error "Point is not on a session row")))
+    ;; Picking a session dismisses the dashboard, like a picker.  Skip it
+    ;; when the dashboard is still what the selected window shows (nothing
+    ;; was displayed yet, e.g. an asynchronous resume).
+    (when (and agent-shell-dashboard-quit-on-open
+               (buffer-live-p dash-buf)
+               (not (eq (window-buffer (selected-window)) dash-buf)))
+      ;; The session opened in another window, leaving the dashboard on
+      ;; screen.  Delete that window outright: `quit-window' only does so
+      ;; for a window created for the dashboard, and otherwise leaves the
+      ;; split in place showing whatever was there before (often the very
+      ;; session just selected), which does not read as closing.
+      (when (and (window-live-p dash-win)
+                 (eq (window-buffer dash-win) dash-buf))
+        (if (eq (window-deletable-p dash-win) t)
+            (delete-window dash-win)
+          (quit-window nil dash-win)))
+      (if (eq agent-shell-dashboard-quit-on-open 'bury)
+          (bury-buffer dash-buf)
+        (kill-buffer dash-buf)))))
 
 (defun agent-shell-dashboard--goto-first-row ()
   "Move point to the first navigable row, if any."
