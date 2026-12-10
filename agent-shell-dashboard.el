@@ -633,6 +633,16 @@ a plain tail excerpt.  Add e.g. \"--model\" \"haiku\" for a faster model."
          (head (if (> (length clean) 60) (concat (substring clean 0 60) "…") clean)))
     (concat "summarizing… " head)))
 
+(defun agent-shell-dashboard--summary-line (output)
+  "Return the summary in the summarizer's OUTPUT, or nil when there is none.
+That is its last non-empty line that is not a CLI notice: a tool may
+print warnings (such as a sign-in about to expire) before its answer."
+  (car (last (seq-remove
+              (lambda (line)
+                (string-match-p "\\`[^[:alpha:]]*\\(warning\\|notice\\|error\\):"
+                                (downcase line)))
+              (mapcar #'string-trim (split-string output "\n" t "[ \t\r]+"))))))
+
 (defun agent-shell-dashboard--summarize-async (buffer msg-hash text)
   "Summarize TEXT for BUFFER via `agent-shell-dashboard-summary-command'.
 Stores (MSG-HASH . SUMMARY) in the cache and refreshes the dashboard on
@@ -648,25 +658,32 @@ message it actually describes."
                                      "summary — no quotes, no preamble, no trailing "
                                      "period.\n\n%s")
                              agent-shell-dashboard-summary-word-limit tail))
+             ;; The CLI's own notices (e.g. a sign-in expiry warning) go to
+             ;; stderr; keep them out of the summary.
+             (errbuf (generate-new-buffer " *asd-summary-stderr*"))
              (proc (make-process
                     :name "agent-shell-dashboard-summary"
                     :buffer (generate-new-buffer " *asd-summary*")
+                    :stderr errbuf
                     :command agent-shell-dashboard-summary-command
                     :connection-type 'pipe
                     :noquery t
                     :sentinel
                     (lambda (p _event)
                       (when (memq (process-status p) '(exit signal))
-                        (let ((out (with-current-buffer (process-buffer p)
-                                     (string-trim (buffer-string)))))
+                        (let ((summary (agent-shell-dashboard--summary-line
+                                        (with-current-buffer (process-buffer p)
+                                          (buffer-string)))))
                           (kill-buffer (process-buffer p))
+                          (when (buffer-live-p errbuf) (kill-buffer errbuf))
                           (when (buffer-live-p buffer)
                             (remhash buffer agent-shell-dashboard--summary-inflight)
-                            (unless (string-empty-p out)
-                              (puthash buffer
-                                       (cons msg-hash (car (split-string out "\n" t)))
+                            (when summary
+                              (puthash buffer (cons msg-hash summary)
                                        agent-shell-dashboard--summary-cache)
                               (agent-shell-dashboard-refresh)))))))))
+        (when-let* ((errproc (get-buffer-process errbuf)))
+          (set-process-query-on-exit-flag errproc nil))
         (process-send-string proc prompt)
         (process-send-eof proc))
     ;; make-process (or the pipe) failed — don't leave the guard stuck.
