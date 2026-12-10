@@ -15,7 +15,9 @@ of doom-dashboard.
   between columns by themselves as the agents work, block and finish. Cards
   that need you (Waiting, Done) also carry a **short summary of the agent's
   last reply** (see below) and a hint when it looks like it's asking you
-  something. Reorder or drop columns with `agent-shell-dashboard-columns`; fix
+  something. In a window too narrow for every column the board collapses:
+  empty columns are dropped and the rest wrap onto further rows, down to a
+  single stacked column. Reorder or drop columns with `agent-shell-dashboard-columns`; fix
   the column width with `agent-shell-dashboard-card-width` (default: fit the
   window).
 - **Quick actions** — the keybinding menu.

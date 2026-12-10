@@ -19,7 +19,7 @@
 ;; doom-dashboard but focused on live agent sessions.  It surfaces, in a
 ;; single read-only buffer:
 ;;
-;;   - an ASCII banner + a one-line heartbeat (session counts)
+;;   - a one-line heartbeat (session counts)
 ;;   - a kanban board: one column per status (Busy, Waiting, Done, Ready,
 ;;     Killed) holding a card for every live agent-shell buffer, with its
 ;;     working directory, model and relative activity time; cards that
@@ -73,15 +73,6 @@
 (defcustom agent-shell-dashboard-buffer-name "*agent-shell-dashboard*"
   "Name of the dashboard buffer."
   :type 'string)
-
-(defcustom agent-shell-dashboard-banner
-  '("   __ _  __ _  ___ _ __ | |_   ___| |__   ___| | |"
-    "  / _` |/ _` |/ _ \\ '_ \\| __| / __| '_ \\ / _ \\ | |"
-    " | (_| | (_| |  __/ | | | |_  \\__ \\ | | |  __/ | |"
-    "  \\__,_|\\__, |\\___|_| |_|\\__| |___/_| |_|\\___|_|_|"
-    "        |___/")
-  "ASCII banner shown at the top of the dashboard, as a list of lines."
-  :type '(repeat string))
 
 (defcustom agent-shell-dashboard-idle-refresh-seconds 30
   "Idle seconds after which a *visible* dashboard is refreshed.
@@ -162,7 +153,10 @@ out of the list are shown in the `ready' column."
 (defcustom agent-shell-dashboard-card-width nil
   "Width of a board column, in characters, or nil to fit the window.
 When nil the columns share the dashboard window's width (between 22 and
-44 characters each) and re-flow when the window is resized."
+44 characters each) and re-flow when the window is resized.  Either
+way, a window too narrow for every column collapses the board: empty
+columns are dropped and the rest wrap onto further rows, down to a
+single stacked column."
   :type '(choice (const :tag "Fit the window" nil) (integer :tag "Characters")))
 
 (defcustom agent-shell-dashboard-cursor-type 'hbar
@@ -306,11 +300,6 @@ still resolves the project root (or worktree root) from it as usual."
 ;; `t' fallback is tuned for dark backgrounds.  When a modus theme is
 ;; active the faces are instead recolored from the live palette (see the
 ;; theme layer at the bottom of this file).
-
-(defface agent-shell-dashboard-banner
-  '((((background light)) :foreground "#3548cf" :weight bold)
-    (t :foreground "#79a8ff" :weight bold))
-  "Face for the ASCII banner.")
 
 (defface agent-shell-dashboard-subtitle
   '((t :inherit shadow))
@@ -924,8 +913,12 @@ message when the summarizer program is unavailable."
 (defvar-local agent-shell-dashboard--card-regions nil
   "Hash of session buffer -> list of (BEG . END) for its card, top line first.")
 
-(defvar-local agent-shell-dashboard--card-width nil
-  "Card width, in columns, the board was last rendered with.")
+(defvar-local agent-shell-dashboard--per-row 1
+  "Number of board columns side by side in one band, as last rendered.
+Fewer than the board has columns when it is collapsed to fit the window.")
+
+(defvar-local agent-shell-dashboard--rendered-width nil
+  "Window body width the board was last laid out for.")
 
 (defvar-local agent-shell-dashboard--last-column 0
   "Index of the board column point was last in.")
@@ -977,18 +970,31 @@ column (or the last one).  The `killed' column is dropped while empty."
     (seq-remove (lambda (col) (and (eq (car col) 'killed) (null (cdr col))))
                 cols)))
 
-(defun agent-shell-dashboard--compute-card-width (ncols)
-  "Return the card width for a board of NCOLS columns.
-`agent-shell-dashboard-card-width' when set, else the widest that fits
-NCOLS columns in the dashboard's window, within sane bounds."
-  (or agent-shell-dashboard-card-width
-      (let* ((win (or (get-buffer-window (current-buffer) 'visible)
-                      (selected-window)))
-             (avail (- (window-body-width win) 2))
-             (ncols (max 1 ncols)))
-        (max 22 (min 44 (/ (- avail (* agent-shell-dashboard--column-gap
-                                       (1- ncols)))
-                           ncols))))))
+(defun agent-shell-dashboard--window-width ()
+  "Return the body width of the window the board is laid out for."
+  (window-body-width (or (get-buffer-window (current-buffer) 'visible)
+                         (selected-window))))
+
+(defun agent-shell-dashboard--layout (board)
+  "Fit BOARD to the dashboard's window; return (COLUMNS PER-ROW WIDTH).
+Normally every column sits side by side, sharing the window's width.
+When the window is too narrow for that the board collapses: empty
+columns are dropped and the remaining COLUMNS wrap, PER-ROW to a band,
+down to a single stacked column in a very narrow window.  WIDTH is the
+card width: `agent-shell-dashboard-card-width' when set, else the widest
+that fits PER-ROW columns, within sane bounds."
+  (let* ((gap agent-shell-dashboard--column-gap)
+         (avail (- (agent-shell-dashboard--window-width) 2))
+         (min-width (or agent-shell-dashboard-card-width 22))
+         (fit (max 1 (/ (+ avail gap) (+ min-width gap))))
+         (columns (if (< fit (length board))
+                      (or (seq-filter #'cdr board) board)
+                    board))
+         (per-row (max 1 (min fit (length columns)))))
+    (list columns
+          per-row
+          (or agent-shell-dashboard-card-width
+              (max 12 (min 44 (/ (- avail (* gap (1- per-row))) per-row)))))))
 
 (defun agent-shell-dashboard--card-line (text face accent buffer end-col width)
   "Return one line of BUFFER's card: TEXT in FACE behind an ACCENT edge.
@@ -1085,31 +1091,37 @@ A nil element is a blank line."
 
 (defun agent-shell-dashboard--insert-board (buffers)
   "Insert the kanban board for BUFFERS, one column per status."
-  (let* ((board (agent-shell-dashboard--board-columns buffers))
-         (width (agent-shell-dashboard--compute-card-width (length board)))
-         (step (+ width agent-shell-dashboard--column-gap))
-         (regions (make-hash-table :test 'eq))
-         (columns (seq-map-indexed
-                   (lambda (col i)
-                     (agent-shell-dashboard--column-lines
-                      col (1+ (* i step)) width))
-                   board)))
+  (pcase-let* ((`(,board ,per-row ,width)
+                (agent-shell-dashboard--layout
+                 (agent-shell-dashboard--board-columns buffers)))
+               (step (+ width agent-shell-dashboard--column-gap))
+               (regions (make-hash-table :test 'eq)))
     (setq agent-shell-dashboard--board board
-          agent-shell-dashboard--card-width width
+          agent-shell-dashboard--per-row per-row
+          agent-shell-dashboard--rendered-width
+          (agent-shell-dashboard--window-width)
           agent-shell-dashboard--card-regions regions)
-    (insert "\n")
-    (dotimes (row (apply #'max 0 (mapcar #'length columns)))
-      (seq-do-indexed
-       (lambda (lines i)
-         (when-let* ((segment (nth row lines)))
-           (insert (agent-shell-dashboard--align-to (1+ (* i step))))
-           (let ((start (point)))
-             (insert segment)
-             (when-let* ((b (get-text-property
-                             start 'agent-shell-dashboard-buffer)))
-               (push (cons start (point)) (gethash b regions))))))
-       columns)
-      (insert "\n"))
+    ;; One band of PER-ROW columns after another; a board that fits its
+    ;; window is a single band.
+    (dolist (band (seq-partition board per-row))
+      (let ((columns (seq-map-indexed
+                      (lambda (col i)
+                        (agent-shell-dashboard--column-lines
+                         col (1+ (* i step)) width))
+                      band)))
+        (insert "\n")
+        (dotimes (row (apply #'max 0 (mapcar #'length columns)))
+          (seq-do-indexed
+           (lambda (lines i)
+             (when-let* ((segment (nth row lines)))
+               (insert (agent-shell-dashboard--align-to (1+ (* i step))))
+               (let ((start (point)))
+                 (insert segment)
+                 (when-let* ((b (get-text-property
+                                 start 'agent-shell-dashboard-buffer)))
+                   (push (cons start (point)) (gethash b regions))))))
+           columns)
+          (insert "\n"))))
     ;; Regions were pushed bottom line first.
     (maphash (lambda (b rs) (puthash b (nreverse rs) regions)) regions)
     (unless buffers
@@ -1298,13 +1310,6 @@ Columns: buffer name, working directory, and when the session was opened."
     (dolist (s sessions)
       (agent-shell-dashboard--insert-recent-session-row s))))
 
-(defun agent-shell-dashboard--insert-banner ()
-  "Insert the ASCII banner and heartbeat subtitle."
-  (insert "\n")
-  (dolist (line agent-shell-dashboard-banner)
-    (agent-shell-dashboard--insert (concat " " line "\n")
-                                   'face 'agent-shell-dashboard-banner)))
-
 (defun agent-shell-dashboard--counts (buffers)
   "Return an alist of category -> count for BUFFERS.
 The accumulator is built with `list'/`cons' (not a quoted literal): a
@@ -1352,7 +1357,7 @@ place, so a literal would accumulate across every call and refresh."
 Assumes the buffer is current and writable."
   (let ((buffers (agent-shell-dashboard--sorted-buffers)))
     (erase-buffer)
-    (agent-shell-dashboard--insert-banner)
+    (insert "\n")
     (agent-shell-dashboard--insert-subtitle buffers)
     (agent-shell-dashboard--insert-board buffers)
     (agent-shell-dashboard--insert-actions)
@@ -1472,7 +1477,7 @@ re-sorting), falling back to the previous line number."
         (agent-shell-dashboard--highlight)))))
 
 (defun agent-shell-dashboard--on-window-size-change (window)
-  "Re-lay out the board when WINDOW's new size changes the card width."
+  "Re-lay out the board when WINDOW's width changed."
   (let ((buf (window-buffer window)))
     (when (eq buf (agent-shell-dashboard--get-buffer))
       ;; Deferred: this hook runs during redisplay.
@@ -1481,9 +1486,8 @@ re-sorting), falling back to the previous line number."
        (lambda ()
          (when (buffer-live-p buf)
            (with-current-buffer buf
-             (unless (eql agent-shell-dashboard--card-width
-                          (agent-shell-dashboard--compute-card-width
-                           (length agent-shell-dashboard--board)))
+             (unless (eql agent-shell-dashboard--rendered-width
+                          (agent-shell-dashboard--window-width))
                (agent-shell-dashboard-refresh)))))))))
 
 (defun agent-shell-dashboard--maybe-refresh ()
@@ -1700,6 +1704,9 @@ A live-session row is switched to; a recent-session row is resumed via
            (< (1+ (cdr pos))
               (length (cdr (nth (car pos) agent-shell-dashboard--board)))))
       (agent-shell-dashboard--goto-card (car pos) (1+ (cdr pos))))
+     ;; A collapsed board wraps: carry on into the column underneath.
+     ((and pos (agent-shell-dashboard--goto-card
+                (+ (car pos) agent-shell-dashboard--per-row) 0)))
      ((or pos (agent-shell-dashboard--session-at-point))
       (or (agent-shell-dashboard--goto-recent 1)
           (message "No more sessions")))
@@ -1711,9 +1718,15 @@ A live-session row is switched to; a recent-session row is resumed via
   (let ((pos (agent-shell-dashboard--card-position
               (agent-shell-dashboard--buffer-at-point))))
     (cond
-     (pos (if (> (cdr pos) 0)
-              (agent-shell-dashboard--goto-card (car pos) (1- (cdr pos)))
-            (message "No previous sessions")))
+     (pos (cond
+           ((> (cdr pos) 0)
+            (agent-shell-dashboard--goto-card (car pos) (1- (cdr pos))))
+           ;; A collapsed board wraps: up into the column above.
+           ((and (>= (car pos) agent-shell-dashboard--per-row)
+                 (agent-shell-dashboard--goto-card
+                  (- (car pos) agent-shell-dashboard--per-row)
+                  most-positive-fixnum)))
+           (t (message "No previous sessions"))))
      ((agent-shell-dashboard--session-at-point)
       (or (agent-shell-dashboard--goto-recent -1)
           ;; Off the top of the recent sessions: back to the bottom of the
@@ -2161,7 +2174,7 @@ Suitable as an `initial-buffer-choice'."
         (let ((inhibit-read-only t))
           (agent-shell-dashboard--render))
         ;; Land on the first card so the highlight starts somewhere useful
-        ;; rather than on the banner.
+        ;; rather than on the heartbeat line.
         (agent-shell-dashboard--goto-first-row)
         (agent-shell-dashboard--highlight)))
     (agent-shell-dashboard--ensure-idle-timer)
@@ -2172,8 +2185,7 @@ Suitable as an `initial-buffer-choice'."
 ;;;; Theme layer — recolor faces from the live modus palette
 
 (defconst agent-shell-dashboard--faces
-  '(agent-shell-dashboard-banner
-    agent-shell-dashboard-subtitle
+  '(agent-shell-dashboard-subtitle
     agent-shell-dashboard-attention
     agent-shell-dashboard-heading-sessions
     agent-shell-dashboard-heading-actions
@@ -2221,8 +2233,7 @@ the reset path."
       (agent-shell-dashboard--reset-theme-faces)
     (ignore-errors
       (modus-themes-with-colors
-        (dolist (fs `((agent-shell-dashboard-banner :foreground ,blue-warmer :weight bold)
-                      (agent-shell-dashboard-subtitle :foreground ,fg-dim)
+        (dolist (fs `((agent-shell-dashboard-subtitle :foreground ,fg-dim)
                       (agent-shell-dashboard-attention :foreground ,red-warmer :weight bold)
                       (agent-shell-dashboard-heading-sessions :foreground ,blue-warmer :weight bold)
                       (agent-shell-dashboard-heading-actions :foreground ,cyan-cooler :weight bold)
