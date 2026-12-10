@@ -20,10 +20,12 @@
 ;; single read-only buffer:
 ;;
 ;;   - an ASCII banner + a one-line heartbeat (session counts)
-;;   - "Needs you": the triage queue (permission requests + finished-but-
-;;     unreviewed sessions, with a one-line excerpt of the last message)
-;;   - "Sessions": every live agent-shell buffer with a status badge,
-;;     working directory, model and relative activity time
+;;   - a kanban board: one column per status (Busy, Waiting, Done, Ready,
+;;     Killed) holding a card for every live agent-shell buffer, with its
+;;     working directory, model and relative activity time; cards that
+;;     need you (permission requests + finished-but-unreviewed sessions)
+;;     also show a short summary of the last message.  Cards move between
+;;     columns by themselves as the agents' status changes.
 ;;   - "Quick actions": a keybinding menu
 ;;   - "Recent sessions": the latest previous (closed) agent-shell sessions,
 ;;     discovered from transcript files; RET on one resumes it
@@ -140,17 +142,33 @@ Called with one argument: the session plist (see
   :type 'function)
 
 (defcustom agent-shell-dashboard-excerpt-width 90
-  "Maximum width of the last-message excerpt in the \"Needs you\" section."
+  "Maximum width of the raw last-message excerpt, before a card wraps it."
   :type 'integer)
 
 (defcustom agent-shell-dashboard-path-width 30
-  "Column width for the working-directory path in the Sessions table."
+  "Column width for the working-directory path in the Recent sessions table."
   :type 'integer)
+
+(defcustom agent-shell-dashboard-columns '(working waiting done ready killed)
+  "Board columns, left to right, as a list of session categories.
+Each of `working' (Busy), `waiting' (awaiting a permission decision),
+`done' (finished, not yet looked at), `ready' (finished and seen) and
+`killed' (dead process) gets a column of session cards.  The `killed'
+column only appears while it has cards.  Sessions in a category left
+out of the list are shown in the `ready' column."
+  :type '(repeat (choice (const working) (const waiting) (const done)
+                         (const ready) (const killed))))
+
+(defcustom agent-shell-dashboard-card-width nil
+  "Width of a board column, in characters, or nil to fit the window.
+When nil the columns share the dashboard window's width (between 22 and
+44 characters each) and re-flow when the window is resized."
+  :type '(choice (const :tag "Fit the window" nil) (integer :tag "Characters")))
 
 (defcustom agent-shell-dashboard-cursor-type 'hbar
   "`cursor-type' used in the dashboard buffer.
-The current row is always shown by `hl-line-mode'; this controls whether
-a cursor is drawn on top of it as well.  Use nil to hide the cursor
+The card at point is always highlighted; this controls whether a cursor
+is drawn on top of it as well.  Use nil to hide the cursor
 entirely, or any valid `cursor-type' value (t, `box', `bar', `hbar',
 ...) to keep it visible."
   :type '(choice (const :tag "No cursor" nil)
@@ -378,6 +396,16 @@ Red, matching how `agent-shell-manager' colors its \"Killed\" status.")
     (t :foreground "#4ae2f0" :background "#004065"
        :box (:line-width (1 . -1) :color "#4ae2f0") :weight bold))
   "Badge face for the worktree tag.")
+
+(defface agent-shell-dashboard-card
+  '((((background light)) :background "#ececf0")
+    (t :background "#262a33"))
+  "Face for the body of a session card on the board.")
+
+(defface agent-shell-dashboard-card-selected
+  '((((background light)) :background "#cdd6ec")
+    (t :background "#3b4358"))
+  "Face for the card (or recent-session row) at point.")
 
 ;;;; Data layer — read agent-shell state
 ;;
@@ -663,7 +691,7 @@ when `agent-shell-dashboard-summary-command's program is unavailable."
 
 (defcustom agent-shell-dashboard-excerpt-function
   #'agent-shell-dashboard-excerpt-summary
-  "Function producing the sub-line shown under a \"Needs you\" row.
+  "Function producing the summary shown on a card that needs you.
 Called with (BUFFER MESSAGE): BUFFER is the agent-shell buffer and
 MESSAGE its last agent message (a string, possibly nil).  Should return
 a one-line string to display verbatim, or nil for no sub-line.
@@ -847,8 +875,6 @@ message when the summarizer program is unavailable."
 ;; with `:align-to' stretch spaces so every column starts at the same x on
 ;; every row — independent of the badge glyph/label widths and of the
 ;; proportional prose font.  This is what keeps the table from jittering.
-(defconst agent-shell-dashboard--col-name 18 "Column where the name field starts.")
-(defconst agent-shell-dashboard--col-path 38 "Column where the path field starts.")
 (defconst agent-shell-dashboard--col-model 70 "Column where the model field starts.")
 (defconst agent-shell-dashboard--col-time 100 "Column where the time field starts.")
 
@@ -856,112 +882,223 @@ message when the summarizer program is unavailable."
   "Return a space whose display stretches point to COL (char units)."
   (propertize " " 'display `(space :align-to ,col)))
 
-(defun agent-shell-dashboard--badge (category worktree)
-  "Return a propertized status badge for CATEGORY (WORKTREE tag optional).
-Rendered in a monospace family (`agent-shell-dashboard-badge-family',
-falling back to the `fixed-pitch' face) and padded to a fixed character
-width, so every badge is exactly the same size under a proportional prose
-font; a leading and trailing space keep glyph and label off the border."
-  ;; All glyphs are single-width, text-presentation symbols (no emoji): the
-  ;; hourglass/warning emoji render double-width and colored, which made
-  ;; badges different sizes.  These are uniform.
-  (let* ((spec (pcase category
-                 ('done    '("●" "Done"    agent-shell-dashboard-badge-done))
-                 ('working '("◆" "Busy"    agent-shell-dashboard-badge-working))
-                 ('waiting '("▲" "Waiting" agent-shell-dashboard-badge-waiting))
-                 ('ready   '("✓" "Ready"   agent-shell-dashboard-badge-ready))
-                 ('killed  '("✗" "Killed"  agent-shell-dashboard-badge-killed))
-                 (_        '("•" "…"       agent-shell-dashboard-dim))))
-         ;; Monospace after the badge face: equal width, badge colors kept.
-         (mono (if agent-shell-dashboard-badge-family
-                   (list :family agent-shell-dashboard-badge-family)
-                 'fixed-pitch))
-         (base (propertize (format " %s %-8s" (nth 0 spec) (nth 1 spec))
-                           'face (list (nth 2 spec) mono))))
-    (if worktree
-        (concat (propertize "[WT]" 'face (list 'agent-shell-dashboard-badge-wt mono))
-                " " base)
-      base)))
+;;;; Kanban board
+;;
+;; Live sessions are laid out as cards in one column per status.  A session's
+;; status comes from agent-shell, so cards move between columns on their own
+;; as agents work, block and finish.  Columns are pinned with `:align-to'
+;; stretch spaces (like the tables), so they line up under any font.
 
-(defun agent-shell-dashboard--insert-session-row (buffer section)
-  "Insert one row for BUFFER in SECTION, propertized for navigation.
-SECTION is `needs-you' or `sessions'; a needy session appears in both,
-so the section is what tells the two rows apart when restoring point."
-  (let* ((cat (agent-shell-dashboard--category buffer))
-         (wt (agent-shell-dashboard--linked-worktree-p
-              (agent-shell-dashboard--cwd buffer)))
-         (badge (agent-shell-dashboard--badge cat wt))
-         (name (agent-shell-dashboard--clean-name buffer))
-         (path (agent-shell-dashboard--truncate-left
-                (abbreviate-file-name (agent-shell-dashboard--cwd buffer))
-                agent-shell-dashboard-path-width))
-         (model (agent-shell-dashboard--model buffer))
-         (time (agent-shell-dashboard--relative-time
-                (agent-shell-dashboard--activity-of buffer)))
-         (start (point)))
-    ;; Columns are pinned with `:align-to' so nothing shifts when badge
-    ;; widths differ.  Fields are truncated (not space-padded) since the
-    ;; stretch spaces provide the gaps.
-    (insert "  " badge)
-    (insert (agent-shell-dashboard--align-to agent-shell-dashboard--col-name))
-    (agent-shell-dashboard--insert (agent-shell-dashboard--fit name 18) 'face 'default)
-    (insert (agent-shell-dashboard--align-to agent-shell-dashboard--col-path))
-    (agent-shell-dashboard--insert path 'face 'agent-shell-dashboard-dim)
-    (insert (agent-shell-dashboard--align-to agent-shell-dashboard--col-model))
-    (agent-shell-dashboard--insert (agent-shell-dashboard--fit model 28)
-                                   'face 'agent-shell-dashboard-model)
-    (insert (agent-shell-dashboard--align-to agent-shell-dashboard--col-time))
-    (agent-shell-dashboard--insert time 'face 'agent-shell-dashboard-dim)
-    (insert "\n")
-    ;; Whole row carries its buffer object so RET/o/K/m act on it.  Rows are
-    ;; distinguished for navigation by this per-row value (a boolean marker
-    ;; would merge adjacent rows into one text-property run).
-    (add-text-properties start (point)
-                         (list 'agent-shell-dashboard-buffer buffer
-                               'agent-shell-dashboard-section section))))
+(defconst agent-shell-dashboard--categories
+  ;; All glyphs are single-width, text-presentation symbols (no emoji).
+  '((working "◆" "Busy"    agent-shell-dashboard-badge-working)
+    (waiting "▲" "Waiting" agent-shell-dashboard-badge-waiting)
+    (done    "●" "Done"    agent-shell-dashboard-badge-done)
+    (ready   "✓" "Ready"   agent-shell-dashboard-badge-ready)
+    (killed  "✗" "Killed"  agent-shell-dashboard-badge-killed))
+  "Alist of session category -> (GLYPH LABEL FACE).")
 
-(defun agent-shell-dashboard--insert-needs-you (buffers)
-  "Insert the \"Needs you\" section for the needy subset of BUFFERS."
-  (let ((needy (seq-filter
-                (lambda (b) (memq (agent-shell-dashboard--category b) '(waiting done)))
-                buffers)))
-    (agent-shell-dashboard--insert-heading
-     "Needs you" 'agent-shell-dashboard-attention
-     (if needy "— triage first" "— all clear"))
-    (if (null needy)
-        (agent-shell-dashboard--insert
-         "  Nothing waiting on you. \n" 'face 'agent-shell-dashboard-dim)
-      (dolist (b needy)
-        (agent-shell-dashboard--insert-session-row b 'needs-you)
-        (let* ((msg (agent-shell-dashboard--last-agent-message b))
-               (hint (or (agent-shell-dashboard--decision-hint msg)
-                         (and (eq (agent-shell-dashboard--category b) 'waiting)
-                              "permission request")))
-               (excerpt (ignore-errors
-                          (funcall agent-shell-dashboard-excerpt-function b msg))))
-          ;; Sub-lines belong to the row above: at-point actions work from
-          ;; them, but they use a separate property so `n'/`p' skip them.
-          (when hint
-            (agent-shell-dashboard--insert (concat "    ↳ " hint "\n")
-                                           'face 'agent-shell-dashboard-attention
-                                           'agent-shell-dashboard-owner b
-                                           'agent-shell-dashboard-section 'needs-you))
-          (when excerpt
-            (agent-shell-dashboard--insert (concat "    │ " excerpt "\n")
-                                           'face 'agent-shell-dashboard-quote
-                                           'agent-shell-dashboard-owner b
-                                           'agent-shell-dashboard-section 'needs-you)))))))
+(defconst agent-shell-dashboard--column-gap 2
+  "Blank columns between two board columns.")
 
-(defun agent-shell-dashboard--insert-sessions (buffers)
-  "Insert the Sessions section listing all BUFFERS."
-  (agent-shell-dashboard--insert-heading
-   "Sessions" 'agent-shell-dashboard-heading-sessions "— RET open · g refresh")
-  (if (null buffers)
-      (agent-shell-dashboard--insert
-       "  No agent-shell sessions. Press c to start one.\n"
-       'face 'agent-shell-dashboard-dim)
+(defvar-local agent-shell-dashboard--board nil
+  "The board as last rendered: a list of (CATEGORY . BUFFERS) columns.")
+
+(defvar-local agent-shell-dashboard--card-regions nil
+  "Hash of session buffer -> list of (BEG . END) for its card, top line first.")
+
+(defvar-local agent-shell-dashboard--card-width nil
+  "Card width, in columns, the board was last rendered with.")
+
+(defvar-local agent-shell-dashboard--last-column 0
+  "Index of the board column point was last in.")
+
+(defvar-local agent-shell-dashboard--selection-overlays nil
+  "Overlays highlighting the card or row at point.")
+
+(defun agent-shell-dashboard--category-spec (category)
+  "Return (GLYPH LABEL FACE) for CATEGORY."
+  (or (cdr (assq category agent-shell-dashboard--categories))
+      '("•" "…" agent-shell-dashboard-dim)))
+
+(defun agent-shell-dashboard--clip (str width)
+  "Truncate STR to WIDTH with a trailing ellipsis; never pads."
+  (if (> (length str) width)
+      (concat (substring str 0 (max 0 (1- width))) "…")
+    str))
+
+(defun agent-shell-dashboard--wrap (text width max-lines)
+  "Split TEXT into at most MAX-LINES lines of about WIDTH characters.
+Words that do not fit pile up on the last line, for the caller to clip."
+  (let ((lines '())
+        (cur ""))
+    (dolist (word (split-string (or text "") "[ \t\n]+" t))
+      (cond
+       ((string-empty-p cur) (setq cur word))
+       ((or (<= (+ (length cur) 1 (length word)) width)
+            (= (length lines) (1- max-lines)))
+        (setq cur (concat cur " " word)))
+       (t (push cur lines)
+          (setq cur word))))
+    (unless (string-empty-p cur) (push cur lines))
+    (nreverse lines)))
+
+(defun agent-shell-dashboard--board-columns (buffers)
+  "Group BUFFERS into board columns: a list of (CATEGORY . BUFFERS).
+Columns follow `agent-shell-dashboard-columns'; cards keep the order of
+BUFFERS.  A session whose category has no column lands in the `ready'
+column (or the last one).  The `killed' column is dropped while empty."
+  (let ((cols (mapcar #'list (or agent-shell-dashboard-columns
+                                 '(working waiting done ready killed)))))
     (dolist (b buffers)
-      (agent-shell-dashboard--insert-session-row b 'sessions))))
+      (let ((cell (or (assq (agent-shell-dashboard--category b) cols)
+                      (assq 'ready cols)
+                      (car (last cols)))))
+        (setcdr cell (cons b (cdr cell)))))
+    (dolist (col cols)
+      (setcdr col (nreverse (cdr col))))
+    (seq-remove (lambda (col) (and (eq (car col) 'killed) (null (cdr col))))
+                cols)))
+
+(defun agent-shell-dashboard--compute-card-width (ncols)
+  "Return the card width for a board of NCOLS columns.
+`agent-shell-dashboard-card-width' when set, else the widest that fits
+NCOLS columns in the dashboard's window, within sane bounds."
+  (or agent-shell-dashboard-card-width
+      (let* ((win (or (get-buffer-window (current-buffer) 'visible)
+                      (selected-window)))
+             (avail (- (window-body-width win) 2))
+             (ncols (max 1 ncols)))
+        (max 22 (min 44 (/ (- avail (* agent-shell-dashboard--column-gap
+                                       (1- ncols)))
+                           ncols))))))
+
+(defun agent-shell-dashboard--card-line (text face accent buffer end-col width)
+  "Return one line of BUFFER's card: TEXT in FACE behind an ACCENT edge.
+The line is WIDTH columns wide and stretches to END-COL."
+  (propertize
+   (concat
+    (propertize "▌" 'face (list (if accent (list :foreground accent) 'default)
+                                'agent-shell-dashboard-card))
+    (propertize (concat " " (agent-shell-dashboard--clip text (- width 3)))
+                'face (list face 'agent-shell-dashboard-card))
+    (propertize " " 'face 'agent-shell-dashboard-card
+                'display `(space :align-to ,end-col)))
+   ;; Every line of the card carries its buffer so RET/K/m/... act on it.
+   'agent-shell-dashboard-buffer buffer))
+
+(defun agent-shell-dashboard--card-lines (buffer column-category end-col width)
+  "Return the propertized lines of BUFFER's card.
+The card sits in the COLUMN-CATEGORY column, is WIDTH columns wide and
+ends at END-COL.  Name, directory, model and activity time; a card that
+needs you (waiting or done) adds what it is asking and a summary of the
+agent's last reply."
+  (let* ((cat (agent-shell-dashboard--category buffer))
+         (spec (agent-shell-dashboard--category-spec cat))
+         (accent (face-foreground (nth 2 spec) nil t))
+         (inner (- width 3))
+         (cwd (agent-shell-dashboard--cwd buffer))
+         (needy (memq cat '(waiting done)))
+         (msg (and needy (agent-shell-dashboard--last-agent-message buffer)))
+         (hint (and needy
+                    (or (agent-shell-dashboard--decision-hint msg)
+                        (and (eq cat 'waiting) "permission request"))))
+         (excerpt (and needy
+                       (ignore-errors
+                         (funcall agent-shell-dashboard-excerpt-function
+                                  buffer msg))))
+         (status (concat
+                  ;; Only worth saying when the column does not already.
+                  (unless (eq cat column-category)
+                    (format "%s %s · " (nth 0 spec) (nth 1 spec)))
+                  (agent-shell-dashboard--relative-time
+                   (agent-shell-dashboard--activity-of buffer))
+                  (when (agent-shell-dashboard--linked-worktree-p cwd)
+                    " · worktree"))))
+    (mapcar
+     (lambda (line)
+       (agent-shell-dashboard--card-line (car line) (cdr line)
+                                         accent buffer end-col width))
+     (append
+      (list (cons (agent-shell-dashboard--clean-name buffer) 'bold)
+            (cons (string-trim-right
+                   (agent-shell-dashboard--truncate-left
+                    (abbreviate-file-name cwd) inner))
+                  'agent-shell-dashboard-dim)
+            (cons (agent-shell-dashboard--model buffer)
+                  'agent-shell-dashboard-model)
+            (cons status 'agent-shell-dashboard-dim))
+      (when hint
+        (list (cons (concat "↳ " hint) 'agent-shell-dashboard-attention)))
+      (mapcar (lambda (l) (cons l 'agent-shell-dashboard-quote))
+              (agent-shell-dashboard--wrap excerpt inner 2))))))
+
+(defun agent-shell-dashboard--column-header (category count end-col)
+  "Return the header band for the CATEGORY column holding COUNT cards.
+The band stretches to END-COL."
+  (let ((spec (agent-shell-dashboard--category-spec category)))
+    ;; One face run over label and stretch, so the box is drawn unbroken.
+    (propertize
+     (concat (format " %s %s  %d" (nth 0 spec) (nth 1 spec) count)
+             (propertize " " 'display `(space :align-to ,end-col)))
+     'face (list (nth 2 spec)
+                 (if agent-shell-dashboard-badge-family
+                     (list :family agent-shell-dashboard-badge-family)
+                   'fixed-pitch)))))
+
+(defun agent-shell-dashboard--column-lines (column start-col width)
+  "Return COLUMN's lines, top to bottom: header, then its cards.
+COLUMN is (CATEGORY . BUFFERS), drawn WIDTH columns wide from START-COL.
+A nil element is a blank line."
+  (let ((end-col (+ start-col width))
+        (lines '()))
+    (push (agent-shell-dashboard--column-header
+           (car column) (length (cdr column)) end-col)
+          lines)
+    (push nil lines)
+    (if (null (cdr column))
+        (push (propertize "  —" 'face 'agent-shell-dashboard-dim) lines)
+      (dolist (b (cdr column))
+        (dolist (line (agent-shell-dashboard--card-lines
+                       b (car column) end-col width))
+          (push line lines))
+        (push nil lines))
+      (pop lines))
+    (nreverse lines)))
+
+(defun agent-shell-dashboard--insert-board (buffers)
+  "Insert the kanban board for BUFFERS, one column per status."
+  (let* ((board (agent-shell-dashboard--board-columns buffers))
+         (width (agent-shell-dashboard--compute-card-width (length board)))
+         (step (+ width agent-shell-dashboard--column-gap))
+         (regions (make-hash-table :test 'eq))
+         (columns (seq-map-indexed
+                   (lambda (col i)
+                     (agent-shell-dashboard--column-lines
+                      col (1+ (* i step)) width))
+                   board)))
+    (setq agent-shell-dashboard--board board
+          agent-shell-dashboard--card-width width
+          agent-shell-dashboard--card-regions regions)
+    (insert "\n")
+    (dotimes (row (apply #'max 0 (mapcar #'length columns)))
+      (seq-do-indexed
+       (lambda (lines i)
+         (when-let* ((segment (nth row lines)))
+           (insert (agent-shell-dashboard--align-to (1+ (* i step))))
+           (let ((start (point)))
+             (insert segment)
+             (when-let* ((b (get-text-property
+                             start 'agent-shell-dashboard-buffer)))
+               (push (cons start (point)) (gethash b regions))))))
+       columns)
+      (insert "\n"))
+    ;; Regions were pushed bottom line first.
+    (maphash (lambda (b rs) (puthash b (nreverse rs) regions)) regions)
+    (unless buffers
+      (agent-shell-dashboard--insert
+       "\n  No agent-shell sessions. Press c to start one.\n"
+       'face 'agent-shell-dashboard-dim))))
 
 (defun agent-shell-dashboard--insert-action (spec)
   "Insert one `[key] label' cell for SPEC, a (KEY . LABEL) cons, padded."
@@ -1185,37 +1322,25 @@ place, so a literal would accumulate across every call and refresh."
                                      'face 'agent-shell-dashboard-attention))
     (insert "\n")))
 
-(defun agent-shell-dashboard--insert-footer (buffers)
-  "Insert the stats footer line for BUFFERS."
-  (let ((counts (agent-shell-dashboard--counts buffers)))
-    (insert "\n")
-    (agent-shell-dashboard--insert
-     (format "  ● %d done · ◆ %d busy · ▲ %d waiting · ✓ %d ready"
-             (alist-get 'done counts 0)
-             (alist-get 'working counts 0)
-             (alist-get 'waiting counts 0)
-             (alist-get 'ready counts 0))
-     'face 'agent-shell-dashboard-dim)
-    (insert "\n")
-    (agent-shell-dashboard--insert
-     "  n / p next / prev item · RET open · ? help"
-     'face 'agent-shell-dashboard-dim)
-    (insert "\n")))
+(defun agent-shell-dashboard--insert-footer ()
+  "Insert the key-hint footer line."
+  (insert "\n")
+  (agent-shell-dashboard--insert
+   "  n / p next / prev card · ← ↓ ↑ → / h j k l move · RET open · ? help"
+   'face 'agent-shell-dashboard-dim)
+  (insert "\n"))
 
 (defun agent-shell-dashboard--render ()
   "Render the whole dashboard into the current buffer.
 Assumes the buffer is current and writable."
-  (let* ((buffers (agent-shell-dashboard--sorted-buffers))
-         (live (seq-remove (lambda (b) (eq (agent-shell-dashboard--category b) 'killed))
-                           buffers)))
+  (let ((buffers (agent-shell-dashboard--sorted-buffers)))
     (erase-buffer)
     (agent-shell-dashboard--insert-banner)
     (agent-shell-dashboard--insert-subtitle buffers)
-    (agent-shell-dashboard--insert-needs-you live)
-    (agent-shell-dashboard--insert-sessions buffers)
+    (agent-shell-dashboard--insert-board buffers)
     (agent-shell-dashboard--insert-actions)
     (agent-shell-dashboard--insert-recent-sessions)
-    (agent-shell-dashboard--insert-footer buffers)
+    (agent-shell-dashboard--insert-footer)
     (goto-char (point-min))))
 
 ;;;; Refresh
@@ -1236,17 +1361,17 @@ PRED is called with the position of each line's start."
         (forward-line 1)))
     found))
 
-(defun agent-shell-dashboard--goto-buffer-row (buffer &optional section)
-  "Put point on the row for live session BUFFER.  Return non-nil if found.
-With SECTION, only a row in that section matches.  Restores position by
-session identity (robust to re-sorting), unlike a raw line number."
-  (when (buffer-live-p buffer)
-    (agent-shell-dashboard--goto-row-if
-     (lambda (pos)
-       (and (eq (get-text-property pos 'agent-shell-dashboard-buffer) buffer)
-            (or (null section)
-                (eq (get-text-property pos 'agent-shell-dashboard-section)
-                    section)))))))
+(defun agent-shell-dashboard--card-home (buffer)
+  "Return the position of the top-left of session BUFFER's card, or nil."
+  (and buffer agent-shell-dashboard--card-regions
+       (car (car (gethash buffer agent-shell-dashboard--card-regions)))))
+
+(defun agent-shell-dashboard--goto-buffer-card (buffer)
+  "Put point on session BUFFER's card.  Return point, or nil if it has none.
+Restores position by session identity, so it survives the card moving to
+another column."
+  (when-let* ((home (agent-shell-dashboard--card-home buffer)))
+    (goto-char home)))
 
 (defun agent-shell-dashboard--goto-recent-row (id)
   "Put point on the Recent-sessions row whose session id is ID."
@@ -1259,13 +1384,11 @@ session identity (robust to re-sorting), unlike a raw line number."
 
 (defun agent-shell-dashboard--point-snapshot (pos)
   "Return a restore snapshot for buffer position POS.
-Records which item point is on — the live session (buffer identity,
-including from a Needs-you sub-line), the section it is listed in, or
-the recent session id — plus the line number as a last resort."
+Records which item point is on — the live session whose card it is
+\(buffer identity) or the recent session id — plus the line number as a
+last resort."
   (let ((pos (min pos (point-max))))
-    (list :buffer (or (get-text-property pos 'agent-shell-dashboard-buffer)
-                      (get-text-property pos 'agent-shell-dashboard-owner))
-          :section (get-text-property pos 'agent-shell-dashboard-section)
+    (list :buffer (get-text-property pos 'agent-shell-dashboard-buffer)
           :session-id (plist-get (get-text-property
                                   pos 'agent-shell-dashboard-session)
                                  :id)
@@ -1273,20 +1396,31 @@ the recent session id — plus the line number as a last resort."
 
 (defun agent-shell-dashboard--restore-point (snapshot)
   "Move point to SNAPSHOT's item and return point.
-Prefers the same session in the same section, so a session that turns
-needy (and so is now listed twice) does not yank point from Sessions up
-into Needs you.  If the item left its section — say it stopped needing
-you — point follows it to wherever it is still listed.  Falls back to
-the recent session id, then to the old line number."
-  (let ((buffer (plist-get snapshot :buffer)))
-    (or (and buffer
-             (or (agent-shell-dashboard--goto-buffer-row
-                  buffer (plist-get snapshot :section))
-                 (agent-shell-dashboard--goto-buffer-row buffer)))
-        (agent-shell-dashboard--goto-recent-row (plist-get snapshot :session-id))
-        (progn (goto-char (point-min))
-               (forward-line (1- (plist-get snapshot :line)))
-               (point)))))
+Point follows a session's card to whichever column it is now in.  Falls
+back to the recent session id, then to the old line number."
+  (or (agent-shell-dashboard--goto-buffer-card (plist-get snapshot :buffer))
+      (agent-shell-dashboard--goto-recent-row (plist-get snapshot :session-id))
+      (progn (goto-char (point-min))
+             (forward-line (1- (plist-get snapshot :line)))
+             (point))))
+
+(defun agent-shell-dashboard--highlight ()
+  "Highlight the card, or the recent-session row, at point.
+A card spans several lines of one column, so `hl-line-mode' cannot mark
+it; overlays over the card's own text do."
+  (mapc #'delete-overlay agent-shell-dashboard--selection-overlays)
+  (setq agent-shell-dashboard--selection-overlays nil)
+  (let ((buffer (get-text-property (point) 'agent-shell-dashboard-buffer)))
+    (dolist (region
+             (cond
+              (buffer (and agent-shell-dashboard--card-regions
+                           (gethash buffer agent-shell-dashboard--card-regions)))
+              ((get-text-property (point) 'agent-shell-dashboard-session)
+               (list (cons (line-beginning-position)
+                           (min (point-max) (1+ (line-end-position))))))))
+      (let ((ov (make-overlay (car region) (cdr region))))
+        (overlay-put ov 'face 'agent-shell-dashboard-card-selected)
+        (push ov agent-shell-dashboard--selection-overlays)))))
 
 (defun agent-shell-dashboard-refresh ()
   "Rebuild the dashboard, keeping point on the same session when possible.
@@ -1316,10 +1450,24 @@ re-sorting), falling back to the previous line number."
                             (agent-shell-dashboard--restore-point (cdr ws))))
         (goto-char (agent-shell-dashboard--restore-point buf-snap))
         ;; Timer-driven refreshes run outside the command loop, where
-        ;; `erase-buffer' strands the hl-line overlay and no post-command
-        ;; hook fires to fix it — re-highlight explicitly.
-        (when (bound-and-true-p hl-line-mode)
-          (hl-line-highlight))))))
+        ;; `erase-buffer' strands the selection overlays and no post-command
+        ;; hook fires to fix them — re-highlight explicitly.
+        (agent-shell-dashboard--highlight)))))
+
+(defun agent-shell-dashboard--on-window-size-change (window)
+  "Re-lay out the board when WINDOW's new size changes the card width."
+  (let ((buf (window-buffer window)))
+    (when (eq buf (agent-shell-dashboard--get-buffer))
+      ;; Deferred: this hook runs during redisplay.
+      (run-with-timer
+       0 nil
+       (lambda ()
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (unless (eql agent-shell-dashboard--card-width
+                          (agent-shell-dashboard--compute-card-width
+                           (length agent-shell-dashboard--board)))
+               (agent-shell-dashboard-refresh)))))))))
 
 (defun agent-shell-dashboard--maybe-refresh ()
   "Refresh the dashboard only when it is displayed in some window."
@@ -1422,22 +1570,54 @@ file does not stack anything."
 ;;;; Navigation & actions
 
 (defun agent-shell-dashboard--buffer-at-point ()
-  "Return the agent-shell buffer described by the row at point, or nil.
-A Needs-you sub-line (hint or summary) counts as its session's row."
-  (or (get-text-property (point) 'agent-shell-dashboard-buffer)
-      (get-text-property (point) 'agent-shell-dashboard-owner)))
+  "Return the agent-shell buffer whose card is at point, or nil."
+  (get-text-property (point) 'agent-shell-dashboard-buffer))
 
 (defun agent-shell-dashboard--session-at-point ()
   "Return the recent-session plist described by the row at point, or nil."
   (get-text-property (point) 'agent-shell-dashboard-session))
 
-(defun agent-shell-dashboard--row-at-point-p (&optional pos)
-  "Return non-nil when POS (or point) is on a navigable row.
-Navigable rows are live-session rows (`agent-shell-dashboard-buffer')
-and recent-session rows (`agent-shell-dashboard-session')."
-  (let ((p (or pos (point))))
-    (or (get-text-property p 'agent-shell-dashboard-buffer)
-        (get-text-property p 'agent-shell-dashboard-session))))
+(defun agent-shell-dashboard--card-position (buffer)
+  "Return (COLUMN . ROW), the board indices of session BUFFER's card, or nil."
+  (let ((ci 0) found)
+    (dolist (col agent-shell-dashboard--board)
+      (unless found
+        (when-let* ((ri (seq-position (cdr col) buffer #'eq)))
+          (setq found (cons ci ri))))
+      (setq ci (1+ ci)))
+    found))
+
+(defun agent-shell-dashboard--goto-card (column row)
+  "Put point on the card at ROW of board COLUMN; return point or nil.
+ROW is clamped to the column's last card."
+  (when-let* ((cards (cdr (nth column agent-shell-dashboard--board)))
+              (home (agent-shell-dashboard--card-home
+                     (nth (min row (1- (length cards))) cards))))
+    (setq agent-shell-dashboard--last-column column)
+    (goto-char home)))
+
+(defun agent-shell-dashboard--goto-column (start dir row)
+  "Put point on ROW of the nearest column with cards, DIR from START.
+Wraps around the board.  Return point, or nil when the board is empty."
+  (let ((n (length agent-shell-dashboard--board))
+        (i start)
+        (tries 0)
+        found)
+    (while (and (not found) (< tries n))
+      (setq i (mod (+ i dir) n)
+            tries (1+ tries)
+            found (agent-shell-dashboard--goto-card i row)))
+    found))
+
+(defun agent-shell-dashboard--goto-recent (dir)
+  "Put point on the nearest recent-session row in direction DIR (1 or -1).
+Return point, or nil (leaving point alone) when there is none."
+  (let (found)
+    (save-excursion
+      (while (and (not found) (zerop (forward-line dir)) (not (eobp)))
+        (when (get-text-property (point) 'agent-shell-dashboard-session)
+          (setq found (point)))))
+    (when found (goto-char found))))
 
 (defun agent-shell-dashboard--display (buffer)
   "Select BUFFER's window if visible, else display it and select it.
@@ -1488,34 +1668,115 @@ A live-session row is switched to; a recent-session row is resumed via
         (kill-buffer dash-buf)))))
 
 (defun agent-shell-dashboard--goto-first-row ()
-  "Move point to the first navigable row, if any."
-  (goto-char (point-min))
-  (while (and (not (eobp))
-              (not (agent-shell-dashboard--row-at-point-p (line-beginning-position))))
-    (forward-line 1)))
+  "Move point to the first card, else the first recent-session row."
+  (or (agent-shell-dashboard--goto-column -1 1 0)
+      (progn (goto-char (point-min))
+             (agent-shell-dashboard--goto-recent 1))))
 
 (defun agent-shell-dashboard-next-row ()
-  "Move point to the next navigable row."
+  "Move down: to the next card in this column, then the recent sessions."
   (interactive)
-  (let ((start (point)) found)
-    (save-excursion
-      (forward-line 1)
-      (while (and (not (eobp)) (not found))
-        (if (agent-shell-dashboard--row-at-point-p (line-beginning-position))
-            (setq found (line-beginning-position))
-          (forward-line 1))))
-    (if found (goto-char found) (goto-char start) (message "No more sessions"))))
+  (let ((pos (agent-shell-dashboard--card-position
+              (agent-shell-dashboard--buffer-at-point))))
+    (cond
+     ((and pos
+           (< (1+ (cdr pos))
+              (length (cdr (nth (car pos) agent-shell-dashboard--board)))))
+      (agent-shell-dashboard--goto-card (car pos) (1+ (cdr pos))))
+     ((or pos (agent-shell-dashboard--session-at-point))
+      (or (agent-shell-dashboard--goto-recent 1)
+          (message "No more sessions")))
+     (t (agent-shell-dashboard--goto-first-row)))))
 
 (defun agent-shell-dashboard-prev-row ()
-  "Move point to the previous navigable row."
+  "Move up: to the previous card in this column, or back onto the board."
   (interactive)
-  (let ((start (point)) found)
-    (save-excursion
-      (while (and (not (bobp)) (not found))
-        (forward-line -1)
-        (when (agent-shell-dashboard--row-at-point-p (line-beginning-position))
-          (setq found (line-beginning-position)))))
-    (if found (goto-char found) (goto-char start) (message "No previous sessions"))))
+  (let ((pos (agent-shell-dashboard--card-position
+              (agent-shell-dashboard--buffer-at-point))))
+    (cond
+     (pos (if (> (cdr pos) 0)
+              (agent-shell-dashboard--goto-card (car pos) (1- (cdr pos)))
+            (message "No previous sessions")))
+     ((agent-shell-dashboard--session-at-point)
+      (or (agent-shell-dashboard--goto-recent -1)
+          ;; Off the top of the recent sessions: back to the bottom of the
+          ;; column point came from (or the nearest one with cards).
+          (agent-shell-dashboard--goto-column
+           (1- agent-shell-dashboard--last-column) 1 most-positive-fixnum)
+          (message "No previous sessions")))
+     (t (agent-shell-dashboard--goto-first-row)))))
+
+(defun agent-shell-dashboard--move-column (dir)
+  "Move point to the same row of the next column with cards, DIR away."
+  (let ((pos (agent-shell-dashboard--card-position
+              (agent-shell-dashboard--buffer-at-point))))
+    (or (if pos
+            (agent-shell-dashboard--goto-column (car pos) dir (cdr pos))
+          (agent-shell-dashboard--goto-column
+           (- agent-shell-dashboard--last-column dir) dir 0))
+        (message "No sessions on the board"))))
+
+(defun agent-shell-dashboard--goto-column-nowrap (start dir row)
+  "Put point on ROW of the first column with cards strictly DIR of START.
+Unlike `agent-shell-dashboard--goto-column' this stops at the board's
+edge.  Return point, or nil when there is no such column."
+  (let ((n (length agent-shell-dashboard--board))
+        (i (+ start dir))
+        found)
+    (while (and (not found) (>= i 0) (< i n))
+      (setq found (agent-shell-dashboard--goto-card i row)
+            i (+ i dir)))
+    found))
+
+(defun agent-shell-dashboard-next-item ()
+  "Move to the next card, walking the whole board.
+Goes down the column, then on to the top of the next column with cards,
+and after the last card into the recent sessions."
+  (interactive)
+  (let ((pos (agent-shell-dashboard--card-position
+              (agent-shell-dashboard--buffer-at-point))))
+    (cond
+     ((and pos
+           (< (1+ (cdr pos))
+              (length (cdr (nth (car pos) agent-shell-dashboard--board)))))
+      (agent-shell-dashboard--goto-card (car pos) (1+ (cdr pos))))
+     (pos (or (agent-shell-dashboard--goto-column-nowrap (car pos) 1 0)
+              (agent-shell-dashboard--goto-recent 1)
+              (message "No more sessions")))
+     ((agent-shell-dashboard--session-at-point)
+      (or (agent-shell-dashboard--goto-recent 1)
+          (message "No more sessions")))
+     (t (agent-shell-dashboard--goto-first-row)))))
+
+(defun agent-shell-dashboard-prev-item ()
+  "Move to the previous card, walking the whole board.
+Goes up the column, then to the bottom of the previous column with
+cards; from the first recent session, back to the board's last card."
+  (interactive)
+  (let ((pos (agent-shell-dashboard--card-position
+              (agent-shell-dashboard--buffer-at-point))))
+    (cond
+     ((and pos (> (cdr pos) 0))
+      (agent-shell-dashboard--goto-card (car pos) (1- (cdr pos))))
+     (pos (or (agent-shell-dashboard--goto-column-nowrap
+               (car pos) -1 most-positive-fixnum)
+              (message "No previous sessions")))
+     ((agent-shell-dashboard--session-at-point)
+      (or (agent-shell-dashboard--goto-recent -1)
+          (agent-shell-dashboard--goto-column-nowrap
+           (length agent-shell-dashboard--board) -1 most-positive-fixnum)
+          (message "No previous sessions")))
+     (t (agent-shell-dashboard--goto-first-row)))))
+
+(defun agent-shell-dashboard-next-column ()
+  "Move point to the next board column that has cards."
+  (interactive)
+  (agent-shell-dashboard--move-column 1))
+
+(defun agent-shell-dashboard-prev-column ()
+  "Move point to the previous board column that has cards."
+  (interactive)
+  (agent-shell-dashboard--move-column -1))
 
 (defun agent-shell-dashboard--invoke (fn var-symbol &optional buffer)
   "Call command FN interactively, in BUFFER when given.
@@ -1758,7 +2019,9 @@ live buffer.  Refreshes afterwards so the reopened session appears."
     (princ "agent-shell-dashboard — keybindings\n")
     (princ "===================================\n\n")
     (princ "Navigation\n")
-    (princ "  n / p         Next / previous item (also TAB / S-TAB)\n")
+    (princ "  n / p         Next / previous card, across the whole board\n")
+    (princ "  j / k         Next / previous card in the column (also up / down)\n")
+    (princ "  l / h         Next / previous column (also TAB / S-TAB, left / right)\n")
     (princ "  RET / o       Open live session / reopen recent session at point\n\n")
     (princ "Sessions\n")
     (princ "  c   New session (in the project you were last working in)\n")
@@ -1781,10 +2044,21 @@ live buffer.  Refreshes afterwards so the reopened session appears."
 
 (defvar-keymap agent-shell-dashboard-mode-map
   :doc "Keymap for `agent-shell-dashboard-mode' (Emacs state)."
-  "TAB"       #'agent-shell-dashboard-next-row
-  "<backtab>" #'agent-shell-dashboard-prev-row
-  "n"         #'agent-shell-dashboard-next-row
-  "p"         #'agent-shell-dashboard-prev-row
+  "TAB"       #'agent-shell-dashboard-next-column
+  "<backtab>" #'agent-shell-dashboard-prev-column
+  "n"         #'agent-shell-dashboard-next-item
+  "p"         #'agent-shell-dashboard-prev-item
+  "j"        #'agent-shell-dashboard-next-row
+  "k"         #'agent-shell-dashboard-prev-row
+  "l"         #'agent-shell-dashboard-next-column
+  "h"         #'agent-shell-dashboard-prev-column
+  ;; Arrows and C-n/C-p/C-f/C-b move card to card, not char to char.
+  "<remap> <next-line>"     #'agent-shell-dashboard-next-row
+  "<remap> <previous-line>" #'agent-shell-dashboard-prev-row
+  "<remap> <forward-char>"  #'agent-shell-dashboard-next-column
+  "<remap> <backward-char>" #'agent-shell-dashboard-prev-column
+  "<remap> <right-char>"    #'agent-shell-dashboard-next-column
+  "<remap> <left-char>"     #'agent-shell-dashboard-prev-column
   "RET"       #'agent-shell-dashboard-open
   "o"         #'agent-shell-dashboard-open
   "c"         #'agent-shell-dashboard-new-session
@@ -1806,9 +2080,11 @@ live buffer.  Refreshes afterwards so the reopened session appears."
   (setq-local truncate-lines t
               cursor-type agent-shell-dashboard-cursor-type
               buffer-read-only t)
-  ;; "At point" actions target whole rows, so the row cue is a full-line
-  ;; highlight; the cursor (customizable, discreet hbar) marks exact point.
-  (hl-line-mode 1)
+  ;; "At point" actions target whole cards, so the cue is a highlight over
+  ;; the card; the cursor (customizable, discreet hbar) marks exact point.
+  (add-hook 'post-command-hook #'agent-shell-dashboard--highlight nil t)
+  (add-hook 'window-size-change-functions
+            #'agent-shell-dashboard--on-window-size-change nil t)
   (setq-local revert-buffer-function
               (lambda (&rest _) (agent-shell-dashboard-refresh))))
 
@@ -1819,10 +2095,18 @@ live buffer.  Refreshes afterwards so the reopened session appears."
 (with-eval-after-load 'evil
   (evil-set-initial-state 'agent-shell-dashboard-mode 'normal)
   (evil-define-key* 'normal agent-shell-dashboard-mode-map
-    (kbd "TAB")       #'agent-shell-dashboard-next-row
-    (kbd "<backtab>") #'agent-shell-dashboard-prev-row
-    "n" #'agent-shell-dashboard-next-row
-    "p" #'agent-shell-dashboard-prev-row
+    (kbd "TAB")       #'agent-shell-dashboard-next-column
+    (kbd "<backtab>") #'agent-shell-dashboard-prev-column
+    "n" #'agent-shell-dashboard-next-item
+    "p" #'agent-shell-dashboard-prev-item
+    "j"#'agent-shell-dashboard-next-row
+    "k" #'agent-shell-dashboard-prev-row
+    "l" #'agent-shell-dashboard-next-column
+    "h" #'agent-shell-dashboard-prev-column
+    (kbd "<down>")    #'agent-shell-dashboard-next-row
+    (kbd "<up>")      #'agent-shell-dashboard-prev-row
+    (kbd "<right>")   #'agent-shell-dashboard-next-column
+    (kbd "<left>")    #'agent-shell-dashboard-prev-column
     (kbd "RET")       #'agent-shell-dashboard-open
     "o" #'agent-shell-dashboard-open
     "c" #'agent-shell-dashboard-new-session
@@ -1859,9 +2143,10 @@ Suitable as an `initial-buffer-choice'."
       (with-current-buffer buf
         (let ((inhibit-read-only t))
           (agent-shell-dashboard--render))
-        ;; Land on the first session row so the row highlight starts
-        ;; somewhere useful rather than on the banner.
-        (agent-shell-dashboard--goto-first-row)))
+        ;; Land on the first card so the highlight starts somewhere useful
+        ;; rather than on the banner.
+        (agent-shell-dashboard--goto-first-row)
+        (agent-shell-dashboard--highlight)))
     (agent-shell-dashboard--ensure-idle-timer)
     (when (called-interactively-p 'interactive)
       (pop-to-buffer-same-window buf))
@@ -1885,7 +2170,9 @@ Suitable as an `initial-buffer-choice'."
     agent-shell-dashboard-badge-waiting
     agent-shell-dashboard-badge-ready
     agent-shell-dashboard-badge-killed
-    agent-shell-dashboard-badge-wt)
+    agent-shell-dashboard-badge-wt
+    agent-shell-dashboard-card
+    agent-shell-dashboard-card-selected)
   "All dashboard faces the theme layer may recolor.")
 
 (defun agent-shell-dashboard--modus-active-p ()
@@ -1944,7 +2231,9 @@ the reset path."
                        :box (:line-width (1 . -1) :color ,red) :weight bold)
                       (agent-shell-dashboard-badge-wt
                        :foreground ,cyan-cooler :background ,bg-cyan-subtle
-                       :box (:line-width (1 . -1) :color ,cyan-cooler) :weight bold)))
+                       :box (:line-width (1 . -1) :color ,cyan-cooler) :weight bold)
+                      (agent-shell-dashboard-card :background ,bg-dim)
+                      (agent-shell-dashboard-card-selected :background ,bg-hl-line)))
           (face-spec-set (car fs) `((t ,@(cdr fs)))))))))
 
 (add-hook 'enable-theme-functions #'agent-shell-dashboard--apply-theme-faces)

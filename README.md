@@ -9,11 +9,15 @@ of doom-dashboard.
 
 ## Sections
 
-- **Needs you** — the triage queue: sessions awaiting a permission decision or
-  finished-but-unreviewed, each with a **one-line summary of the agent's last
-  reply** (see below) and a hint when it looks like it's asking you something.
-- **Sessions** — every live session with a status badge (`● Done`, `⏳ Working`,
-  `⚠ Waiting`, `✓ Ready`, `[WT]` worktree), directory, model, and last activity.
+- **The board** — a kanban board with one column per status (`◆ Busy`,
+  `▲ Waiting`, `● Done`, `✓ Ready`, plus `✗ Killed` while there are any) and a
+  card per live session: name, directory, model, last activity. Cards move
+  between columns by themselves as the agents work, block and finish. Cards
+  that need you (Waiting, Done) also carry a **short summary of the agent's
+  last reply** (see below) and a hint when it looks like it's asking you
+  something. Reorder or drop columns with `agent-shell-dashboard-columns`; fix
+  the column width with `agent-shell-dashboard-card-width` (default: fit the
+  window).
 - **Quick actions** — the keybinding menu.
 - **Recent sessions** — the latest _previous_ (closed) sessions, read from
   agent-shell transcripts under recent projects. `RET` reopens one. Max
@@ -21,7 +25,7 @@ of doom-dashboard.
 
 ## The last-reply summarizer
 
-By **default**, the sub-line under each "Needs you" row is a short **≤10-word
+By **default**, each card that needs you shows a short **≤10-word
 summary of the agent's last reply** — built in, no configuration needed. It:
 
 - runs `agent-shell-dashboard-summary-command` (default `claude -p`)
@@ -98,11 +102,13 @@ Then `doom sync` and restart. Bind it if you like: `(map! :leader "d" #'agent-sh
 Every action delegates to a configurable `agent-shell-dashboard-*-function`, so
 you can wire keys to your own commands without editing the package.
 
-Move between session rows with `TAB` / `S-TAB`; the current row — the target of
-every "at point" action — is highlighted via `hl-line-mode`, with a slim `hbar`
-cursor marking exact point. Customize `agent-shell-dashboard-cursor-type`
-(any `cursor-type` value, or `nil` to hide the cursor and rely on the row
-highlight alone).
+Step through every card with `n` / `p` (down a column, then on to the next
+one), or move in two dimensions with the arrow keys or `h` `j` `k` `l`
+(`TAB` / `S-TAB` also switch columns); the current card — the
+target of every "at point" action — is highlighted, with a slim `hbar` cursor
+marking exact point. Customize `agent-shell-dashboard-cursor-type` (any
+`cursor-type` value, or `nil` to hide the cursor and rely on the card highlight
+alone).
 
 ## Dependencies
 
