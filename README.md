@@ -11,7 +11,12 @@ of doom-dashboard.
 
 - **The board** — a kanban board with one column per status (`◆ Busy`,
   `▲ Waiting`, `● Done`, `✓ Ready`, plus `✗ Killed` while there are any) and a
-  card per live session: name, directory, model, last activity. Cards move
+  card per live session: title, directory, model, last activity. The title is
+  the session's own (what the agent reports, else your first prompt), so
+  sessions in the same project are easy to tell apart; `r` replaces it with a
+  name of your choosing. A session that has moved on is retitled from its
+  transcript, at most every `agent-shell-dashboard-retitle-minutes` (10; `nil`
+  to keep the agent's title). Cards move
   between columns by themselves as the agents work, block and finish. Cards
   that need you (Waiting, Done) also carry a **short summary of the agent's
   last reply** (see below) and a hint when it looks like it's asking you

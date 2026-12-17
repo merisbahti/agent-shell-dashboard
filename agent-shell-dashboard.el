@@ -63,6 +63,13 @@
 (require 'cl-lib)
 (require 'modus-themes nil t)
 
+;; Optional: helm and `consult' preview the session under the cursor in the
+;; picker.
+(declare-function helm "ext:helm-core")
+(declare-function helm-make-source "ext:helm-source")
+(declare-function consult--read "ext:consult")
+(declare-function consult--buffer-preview "ext:consult")
+
 ;;;; Customization
 
 (defgroup agent-shell-dashboard nil
@@ -250,13 +257,25 @@ leaves the dashboard alone, e.g. to keep it as a persistent panel."
                  (const :tag "Leave the dashboard alone" nil)))
 
 (defcustom agent-shell-dashboard-send-function #'agent-shell-send-dwim
-  "Command invoked by `s' to send context to the session at point.
+  "Command invoked by `s' to send context to a session you pick.
 Called interactively from the buffer you were last working in (see
 `agent-shell-dashboard-context-directory'), so the default,
 `agent-shell-send-dwim', picks up that buffer's region, error at point
-or file as usual, but delivers it to the session on the row at point
+or file as usual, but delivers it to the session chosen in the picker
 rather than to the project's last-accessed shell."
   :type '(choice function (const :tag "Unconfigured" nil)))
+
+(defcustom agent-shell-dashboard-session-picker 'auto
+  "Interface `s' uses to pick the session to send context to.
+`helm' and `consult' preview the session under the cursor as you move
+through the list; `completing-read' is the plain minibuffer prompt.
+`auto' takes helm when it is loaded, else consult when it is loaded,
+else `completing-read'.  An interface that is not available falls back
+to `completing-read'."
+  :type '(choice (const :tag "Helm, else consult, else plain" auto)
+                 (const :tag "Helm" helm)
+                 (const :tag "Consult" consult)
+                 (const :tag "Plain completing-read" completing-read)))
 
 (defcustom agent-shell-dashboard-fork-session-function #'agent-shell-fork
   "Command invoked by `f' to fork the session on the row at point.
@@ -632,24 +651,16 @@ print warnings (such as a sign-in about to expire) before its answer."
                                 (downcase line)))
               (mapcar #'string-trim (split-string output "\n" t "[ \t\r]+"))))))
 
-(defun agent-shell-dashboard--summarize-async (buffer msg-hash text)
-  "Summarize TEXT for BUFFER via `agent-shell-dashboard-summary-command'.
-Stores (MSG-HASH . SUMMARY) in the cache and refreshes the dashboard on
-success.  MSG-HASH tags the request so a result is cached under the
-message it actually describes."
-  (puthash buffer msg-hash agent-shell-dashboard--summary-inflight)
+(defun agent-shell-dashboard--run-summarizer (prompt callback)
+  "Run `agent-shell-dashboard-summary-command' on PROMPT, asynchronously.
+CALLBACK is called with the command's answer (see
+`agent-shell-dashboard--summary-line'), or nil when it gave none.
+Return non-nil when the command was started; CALLBACK is never called
+otherwise."
   (condition-case _err
-      (let* ((tail (let ((len (length text))
-                         (n agent-shell-dashboard-summary-input-chars))
-                     (if (> len n) (substring text (- len n)) text)))
-             (prompt (format (concat "In AT MOST %d words, summarize what this "
-                                     "agent message says or asks. Output only the "
-                                     "summary — no quotes, no preamble, no trailing "
-                                     "period.\n\n%s")
-                             agent-shell-dashboard-summary-word-limit tail))
-             ;; The CLI's own notices (e.g. a sign-in expiry warning) go to
-             ;; stderr; keep them out of the summary.
-             (errbuf (generate-new-buffer " *asd-summary-stderr*"))
+      ;; The CLI's own notices (e.g. a sign-in expiry warning) go to
+      ;; stderr; keep them out of the answer.
+      (let* ((errbuf (generate-new-buffer " *asd-summary-stderr*"))
              (proc (make-process
                     :name "agent-shell-dashboard-summary"
                     :buffer (generate-new-buffer " *asd-summary*")
@@ -660,23 +671,44 @@ message it actually describes."
                     :sentinel
                     (lambda (p _event)
                       (when (memq (process-status p) '(exit signal))
-                        (let ((summary (agent-shell-dashboard--summary-line
-                                        (with-current-buffer (process-buffer p)
-                                          (buffer-string)))))
+                        (let ((answer (agent-shell-dashboard--summary-line
+                                       (with-current-buffer (process-buffer p)
+                                         (buffer-string)))))
                           (kill-buffer (process-buffer p))
                           (when (buffer-live-p errbuf) (kill-buffer errbuf))
-                          (when (buffer-live-p buffer)
-                            (remhash buffer agent-shell-dashboard--summary-inflight)
-                            (when summary
-                              (puthash buffer (cons msg-hash summary)
-                                       agent-shell-dashboard--summary-cache)
-                              (agent-shell-dashboard-refresh)))))))))
+                          (funcall callback answer)))))))
         (when-let* ((errproc (get-buffer-process errbuf)))
           (set-process-query-on-exit-flag errproc nil))
         (process-send-string proc prompt)
-        (process-send-eof proc))
-    ;; make-process (or the pipe) failed — don't leave the guard stuck.
-    (error (remhash buffer agent-shell-dashboard--summary-inflight))))
+        (process-send-eof proc)
+        t)
+    (error nil)))
+
+(defun agent-shell-dashboard--summarize-async (buffer msg-hash text)
+  "Summarize TEXT for BUFFER via `agent-shell-dashboard-summary-command'.
+Stores (MSG-HASH . SUMMARY) in the cache and refreshes the dashboard on
+success.  MSG-HASH tags the request so a result is cached under the
+message it actually describes."
+  (puthash buffer msg-hash agent-shell-dashboard--summary-inflight)
+  (let* ((tail (let ((len (length text))
+                     (n agent-shell-dashboard-summary-input-chars))
+                 (if (> len n) (substring text (- len n)) text)))
+         (prompt (format (concat "In AT MOST %d words, summarize what this "
+                                 "agent message says or asks. Output only the "
+                                 "summary — no quotes, no preamble, no trailing "
+                                 "period.\n\n%s")
+                         agent-shell-dashboard-summary-word-limit tail)))
+    (unless (agent-shell-dashboard--run-summarizer
+             prompt
+             (lambda (summary)
+               (when (buffer-live-p buffer)
+                 (remhash buffer agent-shell-dashboard--summary-inflight)
+                 (when summary
+                   (puthash buffer (cons msg-hash summary)
+                            agent-shell-dashboard--summary-cache)
+                   (agent-shell-dashboard-refresh)))))
+      ;; make-process (or the pipe) failed — don't leave the guard stuck.
+      (remhash buffer agent-shell-dashboard--summary-inflight))))
 
 (defun agent-shell-dashboard-excerpt-summary (buffer message)
   "Default sub-line: a cached <=N-word summary of MESSAGE for BUFFER.
@@ -846,6 +878,142 @@ message when the summarizer program is unavailable."
   "Return BUFFER's name with surrounding asterisks stripped."
   (replace-regexp-in-string "\\`\\*\\|\\*\\'" "" (buffer-name buffer)))
 
+(defvar-local agent-shell-dashboard--custom-name nil
+  "The buffer name a session was given from the dashboard, or nil.
+While the buffer still carries that name, it was chosen by hand, so it
+is what titles the session's card.")
+
+(defcustom agent-shell-dashboard-retitle-minutes 10
+  "Minutes after which a session that moved on gets a fresh title, or nil.
+An agent tends to title a session once, early on, so a long session
+drifts away from its title.  With a number here, a session that has been
+active since its title was last settled is given a new one, at most once
+per that many minutes, written by `agent-shell-dashboard-summary-command'
+from the tail of its transcript.  nil keeps the agent's title for good."
+  :type '(choice (number :tag "Minutes") (const :tag "Never retitle" nil)))
+
+(defcustom agent-shell-dashboard-retitle-input-chars 4000
+  "Trailing characters of a session's transcript sent to title it."
+  :type 'integer)
+
+(defvar agent-shell-dashboard--retitles
+  (make-hash-table :test 'eq :weakness 'key)
+  "Agent-shell BUFFER -> (TIME . TITLE) of its last retitling.
+TIME is when the title was settled (or the session first seen); TITLE is
+nil until a first one is written.")
+
+(defvar agent-shell-dashboard--retitle-inflight
+  (make-hash-table :test 'eq :weakness 'key)
+  "Agent-shell buffers with a retitling job in flight.")
+
+(defun agent-shell-dashboard--retitle-async (buffer current)
+  "Write a fresh title for BUFFER's session, whose title is now CURRENT.
+Stores it in `agent-shell-dashboard--retitles' and refreshes the
+dashboard when it lands."
+  (let ((settle
+         (lambda (title)
+           (when (buffer-live-p buffer)
+             (remhash buffer agent-shell-dashboard--retitle-inflight)
+             ;; No answer: keep the title, and wait a full interval again.
+             (puthash buffer
+                      (cons (float-time)
+                            (or (and title
+                                     (string-trim title "[ \t\"'`*#]+"
+                                                  "[ \t\"'`*.]+"))
+                                (cdr (gethash buffer
+                                              agent-shell-dashboard--retitles))))
+                      agent-shell-dashboard--retitles)
+             (when title (agent-shell-dashboard-refresh)))))
+        (tail (ignore-errors
+                (agent-shell-dashboard--transcript-tail
+                 buffer agent-shell-dashboard-retitle-input-chars))))
+    (puthash buffer t agent-shell-dashboard--retitle-inflight)
+    (unless (and tail
+                 (not (string-empty-p tail))
+                 (agent-shell-dashboard--run-summarizer
+                  (format (concat "Below is the latest part of a coding-agent "
+                                  "session. Give a title of AT MOST 6 words for "
+                                  "what the session is working on now. Its "
+                                  "current title is \"%s\": repeat that exactly "
+                                  "if it still fits. Output only the title — no "
+                                  "quotes, no preamble, no trailing period."
+                                  "\n\n%s")
+                          (or current "") tail)
+                  settle))
+      (funcall settle nil))))
+
+(defun agent-shell-dashboard--retitle (buffer current)
+  "Return the title last written for BUFFER's session, or nil.
+CURRENT is the title it would otherwise show.  Starts a retitling job
+when one is due (see `agent-shell-dashboard-retitle-minutes')."
+  (when (and agent-shell-dashboard-retitle-minutes
+             (executable-find (car agent-shell-dashboard-summary-command)))
+    (let ((entry (gethash buffer agent-shell-dashboard--retitles))
+          (now (float-time)))
+      (cond
+       ;; First sight: the agent's own title is fresh enough for now.
+       ((null entry)
+        (puthash buffer (list now) agent-shell-dashboard--retitles))
+       ((and (not (gethash buffer agent-shell-dashboard--retitle-inflight))
+             (> (- now (car entry))
+                (* 60 agent-shell-dashboard-retitle-minutes))
+             (> (agent-shell-dashboard--activity-of buffer) (car entry)))
+        (agent-shell-dashboard--retitle-async buffer (or (cdr entry) current))))
+      (cdr entry))))
+
+(defun agent-shell-dashboard--session-title (buffer)
+  "Return the title of BUFFER's session on one line, or nil.
+That is the one last written for it by the dashboard (see
+`agent-shell-dashboard-retitle-minutes'), else agent-shell's."
+  (let ((title (agent-shell-dashboard--agent-title buffer)))
+    (or (agent-shell-dashboard--retitle buffer title) title)))
+
+(defun agent-shell-dashboard--agent-title (buffer)
+  "Return agent-shell's title for BUFFER's session on one line, or nil.
+That is the title the agent reports, or else the session's first prompt."
+  (when-let* ((title (ignore-errors
+                       (map-nested-elt
+                        (buffer-local-value 'agent-shell--state buffer)
+                        '(:session :title))))
+              ((stringp title))
+              (title (string-trim
+                      (replace-regexp-in-string "[ \t\n\r]+" " " title)))
+              ((not (string-empty-p title))))
+    title))
+
+(defun agent-shell-dashboard-title-default (buffer)
+  "Return the title of the session in BUFFER, for its card.
+A name given with `agent-shell-dashboard-rename-at-point' wins; failing
+that the session's own title (see `agent-shell-dashboard--session-title'),
+which tells apart sessions whose buffers are all named after the same
+agent and project; failing that the buffer name."
+  (or (and (not (equal (buffer-local-value 'agent-shell-dashboard--custom-name
+                                           buffer)
+                       (buffer-name buffer)))
+           (agent-shell-dashboard--session-title buffer))
+      (agent-shell-dashboard--clean-name buffer)))
+
+(defcustom agent-shell-dashboard-title-function
+  #'agent-shell-dashboard-title-default
+  "Function returning the title shown on a session's card.
+Called with the session's agent-shell buffer; should return a string,
+which the card wraps over at most `agent-shell-dashboard-title-lines'
+lines.  Set it to `agent-shell-dashboard--clean-name' for plain buffer
+names.  It runs during render on every refresh, so keep it cheap."
+  :type 'function)
+
+(defcustom agent-shell-dashboard-title-lines 2
+  "Maximum number of lines a card's title may take."
+  :type 'integer)
+
+(defun agent-shell-dashboard--title (buffer)
+  "Return the title to show for the session in BUFFER."
+  (let ((title (ignore-errors
+                 (funcall agent-shell-dashboard-title-function buffer))))
+    (if (and (stringp title) (not (string-empty-p title)))
+        title
+      (agent-shell-dashboard--clean-name buffer))))
+
 (defun agent-shell-dashboard--truncate-left (str width)
   "Truncate STR to WIDTH, keeping the tail and prefixing \"…\" when cut."
   (if (<= (length str) width)
@@ -1013,7 +1181,7 @@ The line is WIDTH columns wide and stretches to END-COL."
 (defun agent-shell-dashboard--card-lines (buffer column-category end-col width)
   "Return the propertized lines of BUFFER's card.
 The card sits in the COLUMN-CATEGORY column, is WIDTH columns wide and
-ends at END-COL.  Name, directory, model and activity time; a card that
+ends at END-COL.  Title, directory, model and activity time; a card that
 needs you (waiting or done) adds what it is asking and a summary of the
 agent's last reply."
   (let* ((cat (agent-shell-dashboard--category buffer))
@@ -1043,8 +1211,11 @@ agent's last reply."
        (agent-shell-dashboard--card-line (car line) (cdr line)
                                          accent buffer end-col width))
      (append
-      (list (cons (agent-shell-dashboard--clean-name buffer) 'bold)
-            (cons (string-trim-right
+      (mapcar (lambda (l) (cons l 'bold))
+              (agent-shell-dashboard--wrap
+               (agent-shell-dashboard--title buffer) inner
+               (max 1 agent-shell-dashboard-title-lines)))
+      (list (cons (string-trim-right
                    (agent-shell-dashboard--truncate-left
                     (abbreviate-file-name cwd) inner))
                   'agent-shell-dashboard-dim)
@@ -1668,25 +1839,30 @@ A live-session row is switched to; a recent-session row is resumed via
             (user-error "That session's buffer is gone — press g to refresh")))
      (session (funcall agent-shell-dashboard-resume-recent-function session))
      (t (user-error "Point is not on a session row")))
-    ;; Picking a session dismisses the dashboard, like a picker.  Skip it
-    ;; when the dashboard is still what the selected window shows (nothing
-    ;; was displayed yet, e.g. an asynchronous resume).
-    (when (and agent-shell-dashboard-quit-on-open
-               (buffer-live-p dash-buf)
-               (not (eq (window-buffer (selected-window)) dash-buf)))
-      ;; The session opened in another window, leaving the dashboard on
-      ;; screen.  Delete that window outright: `quit-window' only does so
-      ;; for a window created for the dashboard, and otherwise leaves the
-      ;; split in place showing whatever was there before (often the very
-      ;; session just selected), which does not read as closing.
-      (when (and (window-live-p dash-win)
-                 (eq (window-buffer dash-win) dash-buf))
-        (if (eq (window-deletable-p dash-win) t)
-            (delete-window dash-win)
-          (quit-window nil dash-win)))
-      (if (eq agent-shell-dashboard-quit-on-open 'bury)
-          (bury-buffer dash-buf)
-        (kill-buffer dash-buf)))))
+    (agent-shell-dashboard--dismiss dash-win dash-buf)))
+
+(defun agent-shell-dashboard--dismiss (dash-win dash-buf)
+  "Dismiss the dashboard DASH-BUF, shown in DASH-WIN, after leaving it.
+Picking a session dismisses the dashboard, like a picker, as directed by
+`agent-shell-dashboard-quit-on-open'.  Does nothing when the dashboard
+is still what the selected window shows (nothing was displayed yet,
+e.g. an asynchronous resume)."
+  (when (and agent-shell-dashboard-quit-on-open
+             (buffer-live-p dash-buf)
+             (not (eq (window-buffer (selected-window)) dash-buf)))
+    ;; The session opened in another window, leaving the dashboard on
+    ;; screen.  Delete that window outright: `quit-window' only does so
+    ;; for a window created for the dashboard, and otherwise leaves the
+    ;; split in place showing whatever was there before (often the very
+    ;; session just selected), which does not read as closing.
+    (when (and (window-live-p dash-win)
+               (eq (window-buffer dash-win) dash-buf))
+      (if (eq (window-deletable-p dash-win) t)
+          (delete-window dash-win)
+        (quit-window nil dash-win)))
+    (if (eq agent-shell-dashboard-quit-on-open 'bury)
+        (bury-buffer dash-buf)
+      (kill-buffer dash-buf))))
 
 (defun agent-shell-dashboard--goto-first-row ()
   "Move point to the first card, else the first recent-session row."
@@ -1897,34 +2073,163 @@ The repo is found from
     (agent-shell-dashboard--invoke agent-shell-dashboard-new-worktree-function
                                    'agent-shell-dashboard-new-worktree-function)))
 
+(defun agent-shell-dashboard--last-shown (buffer)
+  "Return the `float-time' BUFFER was last shown in a window.
+Falls back to its last agent activity when it was never displayed."
+  (if-let* ((time (buffer-local-value 'buffer-display-time buffer)))
+      (float-time time)
+    (agent-shell-dashboard--activity-of buffer)))
+
+(defun agent-shell-dashboard--read-session (prompt &optional default)
+  "Read a live session with PROMPT and return its buffer, or nil if none.
+Candidates are the sessions that are not killed, most recently shown
+first (see `agent-shell-dashboard--last-shown'), except that DEFAULT, a
+session buffer, leads the list when it is one of them.  A lone candidate
+is returned without prompting.
+
+Sessions are listed by their card titles, annotated with status, when
+they were last shown, directory and buffer name.  Under helm or consult
+\(see `agent-shell-dashboard-session-picker') the session under the
+cursor is previewed in the selected window."
+  (let* ((buffers (sort (seq-remove
+                         (lambda (b)
+                           (eq (agent-shell-dashboard--category b) 'killed))
+                         (agent-shell-dashboard--buffers))
+                        (lambda (a b)
+                          (> (agent-shell-dashboard--last-shown a)
+                             (agent-shell-dashboard--last-shown b)))))
+         (buffers (if (memq default buffers)
+                      (cons default (remq default buffers))
+                    buffers))
+         ;; (TITLE . BUFFER), the titles made unique.
+         (sessions '()))
+    (dolist (b buffers)
+      (let* ((title (agent-shell-dashboard--clip
+                     (agent-shell-dashboard--title b) 70))
+             (cand title)
+             (n 1))
+        (while (assoc cand sessions)
+          (setq cand (format "%s <%d>" title (setq n (1+ n)))))
+        (push (cons cand b) sessions)))
+    (setq sessions (nreverse sessions))
+    (cond
+     ((null (cdr buffers)) (car buffers))
+     (t
+      (let* ((names (mapcar #'car sessions))
+             (annotate
+              (lambda (cand)
+                (when-let* ((b (cdr (assoc cand sessions))))
+                  (format "  %-8s %-8s %s  %s"
+                          (agent-shell-dashboard--category b)
+                          (agent-shell-dashboard--relative-time
+                           (agent-shell-dashboard--last-shown b))
+                          (abbreviate-file-name
+                           (agent-shell-dashboard--cwd b))
+                          (agent-shell-dashboard--clean-name b)))))
+             (table
+              (lambda (string pred action)
+                (if (eq action 'metadata)
+                    ;; Keep our recency order rather than the completion
+                    ;; UI's own sorting.  A category of our own, as
+                    ;; annotators keyed on `buffer' (marginalia) would
+                    ;; replace ours, and the candidates are not buffer names.
+                    `(metadata (category . agent-shell-session)
+                               (display-sort-function . identity)
+                               (cycle-sort-function . identity)
+                               (annotation-function . ,annotate))
+                  (complete-with-action action names string pred))))
+             (picker
+              (pcase agent-shell-dashboard-session-picker
+                ('auto (cond ((featurep 'helm) 'helm)
+                             ((featurep 'consult) 'consult)))
+                (picker picker))))
+        (cond
+         ((and (eq picker 'helm) (fboundp 'helm) (fboundp 'helm-make-source))
+          (let ((width (apply #'max (mapcar #'length names))))
+            (helm
+             :prompt prompt
+             :buffer "*helm agent-shell sessions*"
+             :sources
+             (helm-make-source "Agent sessions" 'helm-source-sync
+               :candidates
+               (mapcar
+                (lambda (s)
+                  (cons (concat
+                         (car s)
+                         (make-string (- width (length (car s))) ?\s)
+                         (propertize (funcall annotate (car s))
+                                     'face 'agent-shell-dashboard-dim))
+                        (cdr s)))
+                sessions)
+               ;; Preview: follow the selection in the window helm was
+               ;; called from; helm puts the window back on exit.
+               :follow 1
+               :persistent-action
+               (lambda (b)
+                 (when (buffer-live-p b)
+                   (switch-to-buffer b t t)))
+               :action (lambda (b) b)))))
+         ((and (eq picker 'consult)
+               (fboundp 'consult--read)
+               (fboundp 'consult--buffer-preview))
+          (let ((preview (consult--buffer-preview)))
+            (cdr (assoc
+                  (consult--read
+                   table
+                   :prompt prompt
+                   :require-match t
+                   :sort nil
+                   :default (car names)
+                   :category 'agent-shell-session
+                   :annotate annotate
+                   :state
+                   (lambda (action cand)
+                     (funcall preview action
+                              (when-let* ((b (cdr (assoc cand sessions))))
+                                (buffer-name b)))))
+                  sessions))))
+         (t
+          (cdr (assoc (completing-read prompt table nil t nil nil (car names))
+                      sessions)))))))))
+
 (defun agent-shell-dashboard-send-dwim (&optional arg)
-  "Send context from where you were working to the session at point.
-Runs `agent-shell-dashboard-send-function' (default
-`agent-shell-send-dwim') from the buffer you were last working in, so
-it picks up that buffer's region, error at point, or file, and sends it
-to the session on the row at point.  Off a session row, agent-shell
-chooses the shell as it normally would.  Prefix ARG is passed through:
+  "Send context from where you were working to a session you pick.
+Prompts for the session, most recently shown first, with the session on
+the row at point (if any) as the default.  Then runs
+`agent-shell-dashboard-send-function' (default `agent-shell-send-dwim')
+from the buffer you were last working in, so it picks up that buffer's
+region, error at point, or file, and sends it to the chosen session.
+Afterwards the dashboard is dismissed as when opening a session (see
+`agent-shell-dashboard-quit-on-open').
+
+With no session to pick, agent-shell chooses the shell as it normally
+would.  A prefix ARG skips the picker and is passed through:
 \\[universal-argument] starts a new shell,
 \\[universal-argument] \\[universal-argument] prompts for one."
   (interactive "P")
-  (let ((target (agent-shell-dashboard--buffer-at-point))
-        (source (agent-shell-dashboard--context-buffer t))
-        (fn agent-shell-dashboard-send-function))
-    (unless source
-      (user-error "No file or project buffer to take context from"))
-    (when (and target (not (buffer-live-p target)))
-      (user-error "That session's buffer is gone — press g to refresh"))
+  (let* ((dash-win (selected-window))
+         (dash-buf (current-buffer))
+         (source (or (agent-shell-dashboard--context-buffer t)
+                     (user-error
+                      "No file or project buffer to take context from")))
+         (fn agent-shell-dashboard-send-function)
+         (target (and (null arg)
+                      (fboundp 'agent-shell--shell-buffer)
+                      (agent-shell-dashboard--read-session
+                       "Send context to session: "
+                       (agent-shell-dashboard--buffer-at-point)))))
     (with-current-buffer source
       (let ((current-prefix-arg arg))
-        (if (and target (null arg) (fboundp 'agent-shell--shell-buffer))
+        (if target
             ;; `agent-shell-send-dwim' targets the project's last-accessed
-            ;; shell; point it at the row's session instead.
+            ;; shell; point it at the chosen session instead.
             (cl-letf (((symbol-function 'agent-shell--shell-buffer)
                        (lambda (&rest _) target)))
               (agent-shell-dashboard--invoke
                fn 'agent-shell-dashboard-send-function))
           (agent-shell-dashboard--invoke
-           fn 'agent-shell-dashboard-send-function))))))
+           fn 'agent-shell-dashboard-send-function))))
+    (agent-shell-dashboard--dismiss dash-win dash-buf)))
 
 (defun agent-shell-dashboard-conclusions ()
   "Summarise every session's conclusion.
@@ -1988,15 +2293,21 @@ Run with the row's buffer current by `agent-shell-dashboard-rename-at-point'."
 
 (defun agent-shell-dashboard-rename-at-point ()
   "Rename the agent-shell session on the row at point.
+The new name then titles its card, in place of the session's own title.
 Delegates to `agent-shell-dashboard-rename-function', run with that
 session's buffer current, then refreshes."
   (interactive)
   (let ((buf (agent-shell-dashboard--buffer-at-point)))
     (unless (and buf (buffer-live-p buf))
       (user-error "Point is not on a live session row"))
-    (agent-shell-dashboard--invoke agent-shell-dashboard-rename-function
-                                   'agent-shell-dashboard-rename-function
-                                   buf)
+    (let ((old (buffer-name buf)))
+      (agent-shell-dashboard--invoke agent-shell-dashboard-rename-function
+                                     'agent-shell-dashboard-rename-function
+                                     buf)
+      ;; A name picked by hand outranks the session's own title on the card.
+      (when (and (buffer-live-p buf) (not (equal old (buffer-name buf))))
+        (with-current-buffer buf
+          (setq-local agent-shell-dashboard--custom-name (buffer-name)))))
     (agent-shell-dashboard-refresh)))
 
 (defun agent-shell-dashboard-close-all ()
@@ -2056,7 +2367,7 @@ live buffer.  Refreshes afterwards so the reopened session appears."
     (princ "Sessions\n")
     (princ "  c   New session (in the project you were last working in)\n")
     (princ "  w   New worktree session (of that project)\n")
-    (princ "  s   Send region/error/file from that buffer to session at point\n")
+    (princ "  s   Send region/error/file from that buffer to a session you pick\n")
     (princ "  R   Reopen a previous (closed) session\n")
     (princ "  f   Fork session at point into a new shell\n")
     (princ "  m   Set model of session at point\n")
