@@ -1140,9 +1140,12 @@ column (or the last one).  The `killed' column is dropped while empty."
                 cols)))
 
 (defun agent-shell-dashboard--window-width ()
-  "Return the body width of the window the board is laid out for."
-  (window-body-width (or (get-buffer-window (current-buffer) 'visible)
-                         (selected-window))))
+  "Return the width, in characters, of the window the board is laid out for.
+Counted in the dashboard's own character size, so a scaled font (see
+`text-scale-adjust') gets a board that still fits."
+  (if-let* ((win (get-buffer-window (current-buffer) 'visible)))
+      (window-max-chars-per-line win)
+    (window-body-width (selected-window))))
 
 (defun agent-shell-dashboard--layout (board)
   "Fit BOARD to the dashboard's window; return (COLUMNS PER-ROW WIDTH).
@@ -1528,6 +1531,15 @@ place, so a literal would accumulate across every call and refresh."
   "Render the whole dashboard into the current buffer.
 Assumes the buffer is current and writable."
   (let ((buffers (agent-shell-dashboard--sorted-buffers)))
+    ;; The board is a grid: a line that wraps, or a line-number gutter the
+    ;; layout does not know about, breaks it.  Global modes switch these on
+    ;; after the major mode has run, so they are undone here.
+    (when (bound-and-true-p visual-line-mode) (visual-line-mode -1))
+    (when (bound-and-true-p display-line-numbers-mode)
+      (display-line-numbers-mode -1))
+    (setq truncate-lines t
+          word-wrap nil
+          display-line-numbers nil)
     (erase-buffer)
     (insert "\n")
     (agent-shell-dashboard--insert-subtitle buffers)
@@ -2205,7 +2217,15 @@ The directory comes from
 `agent-shell-dashboard-new-session-function'."
   (interactive)
   (let ((default-directory (agent-shell-dashboard--new-session-directory)))
-    (message "New session from %s" (abbreviate-file-name default-directory))
+    ;; Name the buffer the directory was taken from, so a surprising one
+    ;; can be traced.
+    (message "New session from %s%s"
+             (abbreviate-file-name default-directory)
+             (if-let* (((eq agent-shell-dashboard-new-session-directory-function
+                            #'agent-shell-dashboard-context-directory))
+                       (buf (agent-shell-dashboard--context-buffer)))
+                 (format " (going by %s)" (buffer-name buf))
+               " (the dashboard's own directory)"))
     (agent-shell-dashboard--invoke agent-shell-dashboard-new-session-function
                                    'agent-shell-dashboard-new-session-function)))
 
@@ -2572,6 +2592,8 @@ live buffer.  Refreshes afterwards so the reopened session appears."
   (add-hook 'post-command-hook #'agent-shell-dashboard--highlight nil t)
   (add-hook 'window-size-change-functions
             #'agent-shell-dashboard--on-window-size-change nil t)
+  ;; Scaling the font changes how many characters fit, not the window.
+  (add-hook 'text-scale-mode-hook #'agent-shell-dashboard-refresh nil t)
   (setq-local revert-buffer-function
               (lambda (&rest _) (agent-shell-dashboard-refresh))))
 
