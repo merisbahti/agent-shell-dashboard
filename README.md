@@ -94,6 +94,16 @@ Then `doom sync` and restart. Bind it if you like: `(map! :leader "d" #'agent-sh
 ```
 </details>
 
+## Mode-line indicator
+
+`M-x agent-shell-dashboard-indicator-mode` puts a badge in the mode line
+counting the sessions that need you: `▲` for those waiting on a decision, `●`
+for those that finished while you were not looking. It is empty when there are
+none; hover for their titles, click to open the dashboard. On macOS the total
+also badges Emacs's icon in the Dock and the application switcher
+(`agent-shell-dashboard-indicator-dock-badge`); set
+`agent-shell-dashboard-indicator-mode-line` to `nil` for the badge alone.
+
 ## Keybindings
 
 | Key | Action | Key | Action |

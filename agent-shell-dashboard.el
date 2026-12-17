@@ -65,6 +65,7 @@
 
 ;; Optional: helm and `consult' preview the session under the cursor in the
 ;; picker.
+(declare-function ns-badge "nsfns.m")
 (declare-function helm "ext:helm-core")
 (declare-function helm-make-source "ext:helm-source")
 (declare-function consult--read "ext:consult")
@@ -1684,6 +1685,128 @@ re-sorting), falling back to the previous line number."
     (cancel-timer agent-shell-dashboard--idle-timer)
     (setq agent-shell-dashboard--idle-timer nil)))
 
+;;;; Mode-line indicator
+;;
+;; A badge in the mode line of every window counting the sessions that need
+;; you, so you notice them without the dashboard open.
+
+(defcustom agent-shell-dashboard-indicator-seconds 3
+  "Seconds between updates of the mode-line indicator.
+See `agent-shell-dashboard-indicator-mode'."
+  :type 'number)
+
+(defvar agent-shell-dashboard--indicator ""
+  "The mode-line indicator, as last computed.")
+(put 'agent-shell-dashboard--indicator 'risky-local-variable t)
+
+(defvar agent-shell-dashboard--indicator-timer nil
+  "Timer keeping `agent-shell-dashboard--indicator' current.")
+
+(defvar agent-shell-dashboard--indicator-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [mode-line mouse-1] #'agent-shell-dashboard)
+    map)
+  "Keymap of the mode-line indicator: a click opens the dashboard.")
+
+(defun agent-shell-dashboard--indicator-string ()
+  "Return the mode-line indicator: counts of the sessions that need you.
+Those waiting on a decision, then those that finished unseen; empty when
+there are none."
+  (let ((groups '()))
+    (dolist (b (agent-shell-dashboard--buffers))
+      (let ((cat (agent-shell-dashboard--category b)))
+        (when (memq cat '(waiting done))
+          (push b (alist-get cat groups)))))
+    (if (null groups)
+        ""
+      (concat
+       " "
+       (mapconcat
+        (lambda (cat)
+          (let ((buffers (reverse (alist-get cat groups)))
+                (spec (agent-shell-dashboard--category-spec cat)))
+            (propertize
+             (format "%s%d" (nth 0 spec) (length buffers))
+             'face (list :foreground (face-foreground (nth 2 spec) nil t)
+                         :weight 'bold)
+             'mouse-face 'mode-line-highlight
+             'local-map agent-shell-dashboard--indicator-map
+             'help-echo (format "%s:\n%s\nmouse-1: open the dashboard"
+                                (nth 1 spec)
+                                (mapconcat
+                                 (lambda (b)
+                                   (concat "  " (agent-shell-dashboard--title b)))
+                                 buffers "\n")))))
+        (seq-filter (lambda (cat) (alist-get cat groups)) '(waiting done))
+        " ")
+       " "))))
+
+(defcustom agent-shell-dashboard-indicator-dock-badge t
+  "Whether the indicator also badges Emacs's icon on macOS.
+When non-nil, `agent-shell-dashboard-indicator-mode' puts the number of
+sessions that need you on the app icon, in the Dock and the application
+switcher.  Needs an Emacs with `ns-badge'; ignored elsewhere."
+  :type 'boolean)
+
+(defcustom agent-shell-dashboard-indicator-mode-line t
+  "Whether the indicator shows in the mode line.
+See `agent-shell-dashboard-indicator-mode'."
+  :type 'boolean)
+
+(defvar agent-shell-dashboard--dock-badge nil
+  "The app icon badge as last set by the indicator, or nil for none.")
+
+(defun agent-shell-dashboard--set-dock-badge (badge)
+  "Set the app icon badge to the string BADGE, or clear it when nil.
+Does nothing when it is already that, or where there is no `ns-badge'."
+  (when (and (fboundp 'ns-badge)
+             (not (equal badge agent-shell-dashboard--dock-badge)))
+    (setq agent-shell-dashboard--dock-badge badge)
+    (ignore-errors (ns-badge badge))))
+
+(defun agent-shell-dashboard--update-indicator ()
+  "Recompute the indicator; redraw mode lines and the app badge on change."
+  (let ((new (or (and agent-shell-dashboard-indicator-mode-line
+                      (ignore-errors (agent-shell-dashboard--indicator-string)))
+                 ""))
+        (count (seq-count
+                (lambda (b)
+                  (memq (agent-shell-dashboard--category b) '(waiting done)))
+                (agent-shell-dashboard--buffers))))
+    (unless (equal-including-properties new agent-shell-dashboard--indicator)
+      (setq agent-shell-dashboard--indicator new)
+      (force-mode-line-update t))
+    (agent-shell-dashboard--set-dock-badge
+     (and agent-shell-dashboard-indicator-dock-badge
+          (> count 0)
+          (number-to-string count)))))
+
+;;;###autoload
+(define-minor-mode agent-shell-dashboard-indicator-mode
+  "Show in the mode line how many agent-shell sessions need you.
+A count of the sessions waiting on a decision (▲) and of those that
+finished while you were not looking (●), in the colors of the board's
+columns; nothing while there are none.  Hover for their titles, click
+to open the dashboard.
+
+On macOS their total is also put on Emacs's icon, in the Dock and the
+application switcher (see `agent-shell-dashboard-indicator-dock-badge')."
+  :global t
+  (when agent-shell-dashboard--indicator-timer
+    (cancel-timer agent-shell-dashboard--indicator-timer)
+    (setq agent-shell-dashboard--indicator-timer nil))
+  (setq global-mode-string
+        (delq 'agent-shell-dashboard--indicator
+              (or global-mode-string (list ""))))
+  (if (not agent-shell-dashboard-indicator-mode)
+      (progn (agent-shell-dashboard--set-dock-badge nil)
+             (force-mode-line-update t))
+    (setq global-mode-string
+          (append global-mode-string '(agent-shell-dashboard--indicator)))
+    (setq agent-shell-dashboard--indicator-timer
+          (run-with-timer 0 agent-shell-dashboard-indicator-seconds
+                          #'agent-shell-dashboard--update-indicator))))
+
 ;;;; Event-driven refresh (debounced)
 ;;
 ;; `agent-shell' calls `agent-shell--append-transcript' on every agent output
@@ -1711,21 +1834,40 @@ dashboard buffer exists.  Accepts and ignores any advice arguments."
 ;; --- activity / unseen tracker ---
 ;; `agent-shell--append-transcript' is called with the shell buffer current on
 ;; every agent output chunk (the only activity signal agent-shell exposes).  We
-;; stamp the buffer's activity time and, unless it is on screen, flag it unseen
-;; so a finished session the user has not looked at shows as "Done".
+;; stamp the buffer's activity time and, unless it is on screen in a frame that
+;; has the focus, flag it unseen so a finished session the user has not looked
+;; at shows as "Done".  Selecting the session's window, switching to it in the
+;; selected window or coming back to Emacs with it selected marks it seen.
+
+(defun agent-shell-dashboard--watched-p (buffer)
+  "Return non-nil when BUFFER is on screen in a frame that has the focus."
+  (seq-some (lambda (win) (frame-focus-state (window-frame win)))
+            (get-buffer-window-list buffer nil 'visible)))
 
 (defun agent-shell-dashboard--record-activity (&rest _)
   "Stamp the current agent-shell buffer's activity time; flag unseen if hidden."
   (let ((buf (current-buffer)))
     (when (buffer-live-p buf)
       (puthash buf (float-time) agent-shell-dashboard--activity)
-      (unless (get-buffer-window buf 'visible)
+      (unless (agent-shell-dashboard--watched-p buf)
         (puthash buf t agent-shell-dashboard--unseen)))))
 
-(defun agent-shell-dashboard--track-seen (&optional _window)
-  "Mark the current buffer seen when it is an agent-shell buffer."
-  (when (derived-mode-p 'agent-shell-mode)
-    (agent-shell-dashboard--mark-seen (current-buffer))))
+(defun agent-shell-dashboard--track-seen (&optional frame-or-window)
+  "Mark seen the agent-shell session in the selected window, if any.
+That is the selected window of FRAME-OR-WINDOW's frame (default the
+selected frame), and only while that frame has the focus."
+  (let* ((frame (cond ((framep frame-or-window) frame-or-window)
+                      ((windowp frame-or-window) (window-frame frame-or-window))
+                      (t (selected-frame))))
+         (buf (and (frame-live-p frame)
+                   (frame-focus-state frame)
+                   (window-buffer (frame-selected-window frame)))))
+    (when (and buf
+               (agent-shell-dashboard--unseen-p buf)
+               (provided-mode-derived-p (buffer-local-value 'major-mode buf)
+                                        'agent-shell-mode))
+      (agent-shell-dashboard--mark-seen buf)
+      (agent-shell-dashboard--schedule-refresh))))
 
 (defun agent-shell-dashboard--forget-buffer ()
   "Drop the current buffer from the tracker hashes (on kill)."
@@ -1751,6 +1893,10 @@ file does not stack anything."
     (advice-add 'agent-shell-manager-refresh :after
                 #'agent-shell-dashboard--schedule-refresh))
   (add-hook 'window-selection-change-functions #'agent-shell-dashboard--track-seen)
+  ;; Switching to a session in the selected window selects no new window.
+  (add-hook 'window-buffer-change-functions #'agent-shell-dashboard--track-seen)
+  (add-function :after after-focus-change-function
+                #'agent-shell-dashboard--track-seen)
   (add-hook 'agent-shell-mode-hook #'agent-shell-dashboard--register-tracker))
 
 ;; agent-shell is a hard `require' at the top, so it is already loaded here;
